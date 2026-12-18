@@ -1,0 +1,50 @@
+{
+  "data": [
+    {
+      "id": "msg_palette_user",
+      "type": "user",
+      "time": { "created": 2000 },
+      "text": "Draft a light and dark palette for the transcript widget. Keep code blocks and diffs readable."
+    },
+    {
+      "id": "msg_palette_assistant",
+      "type": "assistant",
+      "time": { "created": 3000, "completed": 4500 },
+      "model": { "id": "gpt-5-mini", "providerID": "openai" },
+      "agent": "plan",
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "Use neutral surfaces in both modes, reserve saturation for diff lines and selection, and make user bubbles slightly tinted.",
+          "time": { "created": 3000, "completed": 3300 }
+        },
+        {
+          "type": "text",
+          "text": "## Palette notes\n\n- **Light**: `#f6f8fb` canvas, white cards, blue selection highlights.\n- **Dark**: `#101217` canvas, layered neutral cards, restrained accent.\n- **Diff lines** use dedicated green/red foregrounds instead of raw saturated fills.\n\n```css\n--code-bg: #0b0e13;\n--diff-add: #88e4b2;\n--diff-del: #ff99a3;\n```"
+        },
+        {
+          "type": "tool",
+          "id": "prt_palette_check",
+          "name": "read",
+          "state": {
+            "status": "completed",
+            "input": { "filePath": "src/theme.rs" },
+            "content": [
+              {
+                "type": "text",
+                "text": "pub enum ThemeMode {\n    Light,\n    Dark,\n}"
+              }
+            ]
+          },
+          "time": { "created": 3400, "ran": 3400, "completed": 3600 }
+        }
+      ]
+    },
+    {
+      "id": "msg_palette_notice",
+      "type": "system",
+      "time": { "created": 4600 },
+      "text": "Model changed to GPT-5 Mini"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+[package]
+name = "opencode-native"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rsfusion = { path = "../rsfusion" }
+opencode-kit = { path = "../opencode-rune/crates/opencode-kit" }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+# PNG decoding for image attachments handed to Canvas::draw_image.
+png = "0.18"
+# Feature-unification shim: net-trust (an opencode-kit dependency) calls
+# rustls::crypto::ring, which opencode-rune's app-level manifests enable.
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+
+[patch.crates-io]
+# opencode-kit inherits its rune-* dependencies from the opencode-rune workspace,
+# whose [patch.crates-io] table only applies to builds rooted in that workspace.
+# Mirror the patched parley_engine (same git rev) that rune-text requires.
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+
+[lints.rust]
+unsafe_code = "forbid"

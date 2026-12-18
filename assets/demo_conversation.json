@@ -1,0 +1,205 @@
+{
+  "data": [
+    {
+      "id": "msg_demo_compaction",
+      "type": "compaction",
+      "time": {
+        "created": 1000
+      },
+      "status": "completed",
+      "summary": "Earlier exploration of palette tokens and scroll state was compacted into this summary."
+    },
+    {
+      "id": "msg_demo_user1",
+      "type": "user",
+      "time": {
+        "created": 2000
+      },
+      "text": "Refactor the transcript view so very long conversations stay fast. Render **Markdown**, fold reasoning and tool output, keep diffs readable, and copy with the native clipboard.\n\n- cache per-message layout\n- only paint visible rows\n- keep streaming smooth",
+      "files": [
+        {
+          "type": "file",
+          "mime": "image/png",
+          "name": "layout-sketch.png",
+          "data": "iVBORw0KGgoAAAANSUhEUgAAAPAAAACCCAYAAAB4v0VYAAAFjUlEQVR4nO3dPWhbVxTA8WPRIUMIFEoKiZ1BNTg1JgQMHjJk8FAImHTzlKFDMelQAm6WLh26dHENoUONpw6ZvDUYvHnIkMFQMEG4KbgaHGFoMbSUDN3codz2WdHH03tXOufc+/9tJpJ838c/972nJ3nq6vXZcxni9r2Hwx4CILLDva2hj5kaFDDhAvoGhdwz4O5wW/tP448KwEALyw8u/Nwr5LcCLsZLuIC+YsjdETeKPxAvYE+xxe6j40avfyBewJZ+ETcGPRCAHb3abIj8XzTxAraFRkOzb83AAPyY+ujTjXMRZl/Ak3Bl+p2yT3hvenZsg/HurHOsPQRkqnTAIiKvf/lpXONwa2ZuUXsIyBjnwIBjBAw4NtIhNCZnYXVTewiIrLWzHv01CdiYEO7xy+fKI0FsYdvGDJmADVlY3STchIVtu7C6GS1izoGNIN58HL98Hu0UKeoM/MHH38V8OVW//vj5xH4X8eYnRFx3Jo4ScErhBmGZJhkyMCoOoZUx++YrxqF07YBTnH2LUl8++MZV6Mw9frSmPQS3Np5saw+BQ+icEW89FtYfAWfKws6XAu31SMCAYwQMOEbAmbJwASYF2uuRgDOmvfN5Z2H98TZS5izshKiu9gyc+q2GqS8ffOMQGnAsyiF0mKVSuu2QmRceRD0HZqcHJotDaMAxAlbW2lmX2Vt3tYcBBbO37tb+QD8BA44RsAHMwvmJMfuKELAZRJyPWPGKcCeWKa2ddb4XOmHhP2iT3wv97vszsV7KlTd//i6XLl/p+W9/v/lr5NcLG5e/zJAes3+ZIdd4h7l0+UqliEXGs7GRntrnwMQ7WL/ZGYiBi1iAYwQMOEbAgGMEDDhGwIBj3Mhh1LUbTe0hYMxOT9q1X4OAjQnhdtpHyiPBuE0350WkXsgEbMi1G03CzUjY1tPN+coR1z4H/uO313VfImll78Qi3nx12keVT5miXMQi4t6IF2VVjTjaIXSuEc/MLcpZ51h7GMgUbyMpY/ZFUGUWJmDAMQIGHCNgwDG+kWMAixfmljd+1h7CxO0//lB7CGZFmYFTjFfE3nLlGK9IvstdBt/IMYSV5ct9J859+fvhHBhwjIABxwjYidwv5OS+/P0QsCO57sS5LncZfJzQGXZmFDEDA47xeeAhUl8++MbngQdIdbmQDj4PDDjGOTDgGAEDjvE2kjNfffNEewjo8vWXj9R+NzOwI8Rrk+Z2IWAniNc2re1DwIBjBAw4RsBOaF4owXBa24eAHSFimzS3C28jOUPEKGIGBhwjYMAxAgYcI2DAMS5iOfPJZ19oDyFZP3z/rfYQRsYM7AjxjpfH9UvATnjcuTzytp4JGHCMgAHHCNgJjxdYPPK2ngnYEW87lzce1y9vIyk7PWnLdHNeOu2jUo/3uJOhnOnmvJyetEd6DjMw4BgBGxBmYeSryuwrQsBmEHG+qsYrwjmwKcWIy54Tw6+wravGK0LA5oSNyWycvjrhBgRsVIyNi/RxDgw4RsCAYwQMOEbAgGMEDDhGwIBjvI1kzNLKmvYQMGEHu9uVn0vAhiytrMmrF8+0h4EJW1pZqxwxh9BGEG++Xr14VvnIi4ANIF5UjZiAlREvgioREzDgGAEDjhEw4BgBA44RsLKD3W25eee+9jBgwM0790d+P5iADSBiVIlXhIDNIOJ8VY1XhFspTTnY3eZe6AxxL3RC6mxM5IdDaMCxkWbgmbnFcY0DQAWlAz7rHI9zHAAqaBzubYmIyMLyA+WhACgjtHq4t8U5MOBZQ+TfkkWYhQHrirOvSI+r0EQM2NSrzf8CDkX3eyAAPcUmi61emIGJGLCnX7wiIlNXr8+edz/h9r2HF35u7T8d09AA9NM9iXbHK9In4KA7ZACT1yvcYGDAASEDkzco3OAfQuyuYSlreOwAAAAASUVORK5CYII="
+        }
+      ]
+    },
+    {
+      "id": "msg_demo_assistant1",
+      "type": "assistant",
+      "time": {
+        "created": 3000,
+        "completed": 4800
+      },
+      "model": {
+        "id": "claude-sonnet-4-5",
+        "providerID": "anthropic"
+      },
+      "agent": "build",
+      "snapshot": {
+        "files": [
+          "src/widget.rs",
+          "src/layout.rs"
+        ]
+      },
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "The old timeline re-measured every message on each frame. I'll cache per-message layout keyed by stable message id and content version, keep a small hit-region list, and only paint messages intersecting the viewport.",
+          "time": {
+            "created": 3000,
+            "completed": 3500
+          }
+        },
+        {
+          "type": "text",
+          "text": "## Layout cache\n\nThe conversation is rendered by a self-drawn widget. Each message is laid out once per width/version and only visible messages paint.\n\nKey changes:\n\n- wrap runs with UTF-8-safe character breaks\n- keep `expanded` state local to the widget\n- paint a slim scrollbar and follow the bottom while streaming\n\n```rust\nlet layout = cache.entry(id).or_insert_with(|| layout_message(msg, width));\npaint_visible(&layout.lines, scroll_y, viewport_h);\n```"
+        },
+        {
+          "type": "tool",
+          "id": "prt_demo_edit",
+          "name": "edit",
+          "state": {
+            "status": "completed",
+            "input": {
+              "filePath": "src/widget.rs",
+              "oldString": "for msg in &messages { draw(msg); }",
+              "newString": "for layout in visible_layouts { paint(layout); }"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "--- a/src/widget.rs\n+++ b/src/widget.rs\n@@ -12,7 +12,8 @@\n- for msg in &messages {\n-     draw(msg);\n- }\n+ for msg in &messages[visible_range] {\n+     paint_message(msg);\n+ }\n+ self.paint_scrollbar(c);"
+              }
+            ]
+          },
+          "time": {
+            "created": 3600,
+            "ran": 3600,
+            "completed": 4100
+          }
+        },
+        {
+          "type": "tool",
+          "id": "prt_demo_tests",
+          "name": "bash",
+          "state": {
+            "status": "completed",
+            "input": {
+              "command": "cargo test --quiet"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "running 12 tests\n............\ntest result: ok. 12 passed; 0 failed; 0 ignored"
+              }
+            ]
+          },
+          "time": {
+            "created": 4200,
+            "ran": 4200,
+            "completed": 4600
+          }
+        },
+        {
+          "type": "text",
+          "text": "### Result\n\nStreaming updates now touch a single message version and repaint only the visible slice of the conversation."
+        }
+      ]
+    },
+    {
+      "id": "msg_demo_notice",
+      "type": "system",
+      "time": {
+        "created": 5000
+      },
+      "text": "Instructions updated: AGENTS.md"
+    },
+    {
+      "id": "msg_demo_shell",
+      "type": "shell",
+      "time": {
+        "created": 5200,
+        "completed": 5400
+      },
+      "shellID": "sh_demo",
+      "command": "cargo test --quiet",
+      "status": "exited",
+      "exit": 0,
+      "output": {
+        "truncated": false,
+        "output": "test result: ok. 12 passed; 0 failed; 0 ignored"
+      }
+    },
+    {
+      "id": "msg_demo_user2",
+      "type": "user",
+      "time": {
+        "created": 6000
+      },
+      "text": "Can you retry the streaming summary after the provider hiccup?"
+    },
+    {
+      "id": "msg_demo_error",
+      "type": "assistant",
+      "time": {
+        "created": 6100,
+        "completed": 6500
+      },
+      "model": {
+        "id": "claude-sonnet-4-5",
+        "providerID": "anthropic"
+      },
+      "agent": "build",
+      "error": {
+        "type": "provider.transport",
+        "message": "Provider stream closed before the reply finished.",
+        "status": 502,
+        "response": {
+          "body": "upstream unexpectedly reset the connection"
+        }
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "The retry reached the provider but the stream closed early."
+        }
+      ]
+    },
+    {
+      "id": "msg_demo_user3",
+      "type": "user",
+      "time": {
+        "created": 7000
+      },
+      "text": "Try once more and stream the summary incrementally."
+    },
+    {
+      "id": "msg_demo_stream",
+      "type": "assistant",
+      "time": {
+        "created": 7100
+      },
+      "model": {
+        "id": "claude-sonnet-4-5",
+        "providerID": "anthropic"
+      },
+      "agent": "build",
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "The last attempt failed at the transport layer. A fresh request should use a smaller summary and keep the cache warm.",
+          "time": {
+            "created": 7100,
+            "completed": 7350
+          }
+        },
+        {
+          "type": "text",
+          "text": "Here is the incremental summary:\n\n## Cached layout\n\nThe widget now lays out each message once"
+        }
+      ]
+    }
+  ]
+}

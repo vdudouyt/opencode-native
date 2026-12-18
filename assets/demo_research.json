@@ -1,0 +1,28 @@
+{
+  "data": [
+    {
+      "id": "msg_research_user",
+      "type": "user",
+      "time": { "created": 2000 },
+      "text": "How should the native client connect to a live OpenCode server?"
+    },
+    {
+      "id": "msg_research_assistant",
+      "type": "assistant",
+      "time": { "created": 3000, "completed": 4200 },
+      "model": { "id": "gpt-5-mini", "providerID": "openai" },
+      "agent": "explore",
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "opencode-kit already owns the HTTP client, lenient transcript parser, and session models. Keep network work on a worker thread and wake the UI through RSFusion's mpsc channel.",
+          "time": { "created": 3000, "completed": 3300 }
+        },
+        {
+          "type": "text",
+          "text": "## Live mode\n\nRun with `OPENCODE_SERVER_URL=http://127.0.0.1:4096 cargo run -- --live`.\n\nThe worker lists sessions with `GET /api/session`, loads messages with `Server::read_message_page`, submits prompts with `Server::send`, and delivers updates over `rsfusion::mpsc`."
+        }
+      ]
+    }
+  ]
+}
