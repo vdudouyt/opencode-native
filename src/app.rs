@@ -2220,6 +2220,10 @@ mod tests {
         assert!(!xml.contains("Refresh theme"));
         assert!(xml.contains("Enter sends · Shift+Enter adds a line"));
         assert!(xml.contains("Enter sends · Shift+Enter adds a line · F5"));
+        assert!(
+            !xml.contains("placeholder=\"Message OpenCode"),
+            "composer TextArea should not show a placeholder"
+        );
         assert!(xml.contains("Jump to latest"));
         assert!(!xml.contains("Ctrl/Cmd+C copies · F5 refreshes"));
     }

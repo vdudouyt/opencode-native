@@ -34,7 +34,7 @@
                 </HStack>
                 <HLine/>
                 <HStack spacing="8">
-                    <TextArea model="composer" placeholder="Message OpenCode…  Enter sends · Shift+Enter adds a line" height="84" hstretch="true" onchange="#composer_changed" bgcolor="{{ surface_color }}" fgcolor="{{ fg_color }}">
+                    <TextArea model="composer" height="84" hstretch="true" onchange="#composer_changed" bgcolor="{{ surface_color }}" fgcolor="{{ fg_color }}">
                         <Shortcut key="Enter" onpressed="#send"/>
                     </TextArea>
                     <VStack spacing="6" width="96">

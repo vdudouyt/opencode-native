@@ -79,8 +79,7 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
   row outside the canvas (never overlapping content/controls or clipping a strip
   into the conversation); the scrollbar is draggable. Footer status is capped to 48 chars with an ellipsis
   and paired with a short `Enter sends · Shift+Enter adds a line · F5` hint so
-  F5/loading/error states and the composer placeholder stay within the 920 px
-  minimum width.
+  F5/loading/error states stay within the 920 px minimum width.
 - Click **Reasoning**, a tool card, or a shell note to fold/expand it. Click
   **Copy** on code blocks, tool input/output, user messages, or errors to copy
   with the native clipboard. Drag inside message text to select (cross-line
