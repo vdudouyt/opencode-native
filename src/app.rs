@@ -102,9 +102,9 @@ enum LoadState {
 #[derive(View)]
 #[view(path = "app.xml", prepare = "#prepare")]
 pub struct App {
-    // Channels wired by <mpsc> in app.xml.
+    // Worker → UI inbox wired by <mpsc> in app.xml. Widget actions use the
+    // ConversationWidget's typed `#[event] onaction` deferred callback instead.
     inbox: Receiver<SourceMessage>,
-    actions: Receiver<WidgetAction>,
 
     // Shared handle passed to the self-drawn conversation widget.
     document: Rc<RefCell<ConversationBridge>>,
@@ -151,7 +151,6 @@ pub struct App {
 impl App {
     pub fn new(mode: SourceMode) -> Self {
         let (inbox_tx, inbox_rx) = rsfusion::mpsc::channel::<SourceMessage>();
-        let (actions_tx, actions_rx) = rsfusion::mpsc::channel::<WidgetAction>();
         let resolved = ResolvedTheme::resolve();
         let palette = resolved.palette;
         let canvas_theme = resolved.canvas_theme.clone();
@@ -164,13 +163,11 @@ impl App {
             },
             palette,
             theme: canvas_theme.clone(),
-            actions: Some(actions_tx),
             status: "Starting data source…".into(),
             jump_to_latest: false,
         };
         Self {
             inbox: inbox_rx,
-            actions: actions_rx,
             document: Rc::new(RefCell::new(bridge)),
             filter: Scalar::new(String::new()),
             project_rows: Scalar::new(Vec::new()),
@@ -2054,6 +2051,118 @@ mod tests {
         let shown = app.status_line.get().clone();
         assert!(shown.chars().count() <= MAX_FOOTER_STATUS_CHARS);
         assert!(shown.ends_with('…'));
+    }
+
+    #[test]
+    fn typed_widget_events_are_deferred_and_drive_native_jump_visibility() {
+        use rsfusion::input::InputEvent;
+        use rsfusion::ports::dummy::DummyBackend;
+        use rsfusion::runner::{event_public, flush_view_public};
+        use rsfusion::tree::Event;
+        use rsfusion::types::{PropKind, PropValue};
+
+        let mut app = App::new(SourceMode::Demo);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        app.source = Some(SourceHandle::detached_for_test(tx));
+        app.active_generation = app.source.as_ref().map(SourceHandle::generation);
+        let sessions = source::demo_sessions().expect("demo fixtures");
+        app.on_source_event(SourceEvent::Initial {
+            mode: SourceMode::Demo,
+            sessions,
+            status: "demo ready".into(),
+        });
+        app.open_session(source::DEMO_RICH_SESSION_ID.into());
+        assert_eq!(
+            app.selected.as_deref(),
+            Some(source::DEMO_RICH_SESSION_ID)
+        );
+
+        let mut view = IntoView::into_view(app);
+        let mut tree = view.view();
+        let mut backend = DummyBackend::new();
+        flush_view_public(&mut view, &mut tree, &mut backend);
+
+        let widget_id = tree
+            .all_nodes()
+            .into_iter()
+            .find(|id| tree.node(*id).kind == WidgetKind::SelfDrawn)
+            .expect("conversation widget node");
+        let jump_button = tree
+            .all_nodes()
+            .into_iter()
+            .find(|id| {
+                tree.node(*id).kind == WidgetKind::Button
+                    && matches!(
+                        tree.node(*id).get_prop(PropKind::Text),
+                        Some(PropValue::Text(text)) if text.contains("Jump to latest")
+                    )
+            })
+            .expect("native Jump-to-latest button");
+        assert!(!*view.state().show_jump_latest.get());
+        assert_eq!(
+            tree.node(jump_button).get_prop(PropKind::Visible),
+            Some(&PropValue::Bool(false))
+        );
+
+        // Input hook emission is deferred: the controller has not run yet and
+        // the action sits on the tree's FIFO EventQueue.
+        event_public(
+            &mut view,
+            &mut tree,
+            widget_id,
+            Event::Input(InputEvent::Wheel {
+                x: 100,
+                y: 100,
+                delta_x: 0,
+                delta_y: 2,
+            }),
+        );
+        assert!(tree.has_pending_events(), "wheel should enqueue an action");
+        assert!(
+            !*view.state().show_jump_latest.get(),
+            "handler must not run synchronously inside the input hook"
+        );
+
+        // Runner drains the deferred callback, then flushes bindings/layout so
+        // the native Jump row becomes visible.
+        flush_view_public(&mut view, &mut tree, &mut backend);
+        assert!(*view.state().show_jump_latest.get());
+        assert_eq!(
+            tree.node(jump_button).get_prop(PropKind::Visible),
+            Some(&PropValue::Bool(true))
+        );
+        assert_eq!(
+            backend.prop_value(jump_button, PropKind::Visible),
+            Some(&PropValue::Bool(true))
+        );
+
+        // Draw-time follow reset: shrink the detached content so it stops
+        // overflowing. The widget only discovers this while drawing during the
+        // flush; its FollowBottomChanged(true) emission is deferred, drained by
+        // the runner, and then hides the native Jump button in the next pass.
+        {
+            let state = view.state_mut();
+            let rich = state
+                .sessions
+                .iter()
+                .find(|s| s.id == source::DEMO_RICH_SESSION_ID)
+                .expect("rich session");
+            rich.doc.borrow_mut().replace_messages(Vec::new());
+        }
+        assert!(*view.state().show_jump_latest.get());
+        flush_view_public(&mut view, &mut tree, &mut backend);
+        assert!(
+            !*view.state().show_jump_latest.get(),
+            "draw-time FollowBottomChanged(true) should be delivered by flush"
+        );
+        assert_eq!(
+            tree.node(jump_button).get_prop(PropKind::Visible),
+            Some(&PropValue::Bool(false))
+        );
+        assert_eq!(
+            backend.prop_value(jump_button, PropKind::Visible),
+            Some(&PropValue::Bool(false))
+        );
     }
 
     #[test]

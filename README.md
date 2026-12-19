@@ -63,10 +63,11 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
 - Conversation: mouse wheel / Up / Down / PgUp / PgDn / Home / End scroll (when
   the conversation widget is focused); the view follows new messages at the
   bottom unless you scroll away. When detached, the widget emits
-  `FollowBottomChanged` through the existing action channel and the native shell
-  shows a real **↓ Jump to latest** button row outside the canvas (never
-  overlapping content/controls or clipping a strip into the conversation); the
-  scrollbar is draggable. Footer status is capped to 48 chars with an ellipsis
+  `FollowBottomChanged` via its typed `#[event] onaction` callback; the runner's
+  deferred FIFO event queue delivers it after the paint/input pass and flushes
+  the binding so the native shell shows/hides a real **↓ Jump to latest** button
+  row outside the canvas (never overlapping content/controls or clipping a strip
+  into the conversation); the scrollbar is draggable. Footer status is capped to 48 chars with an ellipsis
   and paired with a short shortcut hint so F5/loading/error states stay within
   the 920 px minimum width.
 - Click **Reasoning**, a tool card, or a shell note to fold/expand it. Click
@@ -76,18 +77,18 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
   all, or **Escape** to clear selection (when the conversation widget has
   focus).
 - User bubbles have **Copy** and **Edit**; **Edit** loads the prompt back into
-  the composer via a widget-action channel into app state.
+  the composer via the widget's typed deferred `onaction` event into app state.
 
 ## Files
 
 | File | Responsibility |
 |---|---|
-| `views/app.xml` | RSFusion XML shell: window outer margin, `Splitter`, project/session `Table`s, search `TextField`, empty-search hint, session header, `TextArea` composer, conditional native **↓ Jump to latest** row outside the canvas, Send/Cancel/Refresh/Refresh theme buttons, F5 shortcut, mpsc wiring. |
-| `src/app.rs` | `App` view controller. `prepare` reads `theme::current()`, `apply_resolved_theme` maps OS palette/fonts into app state; sidebar projection, send/cancel/refresh, worker lifecycle, recoverable load errors, source event handling. |
+| `views/app.xml` | RSFusion XML shell: window outer margin, `Splitter`, project/session `Table`s, search `TextField`, empty-search hint, session header, `TextArea` composer, conditional native **↓ Jump to latest** row outside the canvas, `ConversationWidget` bound with `onaction="#on_widget_action"`, Send/Cancel/Refresh/Refresh theme buttons, F5 shortcut, worker inbox mpsc wiring. |
+| `src/app.rs` | `App` view controller. `prepare` reads `theme::current()`, `apply_resolved_theme` maps OS palette/fonts into app state; sidebar projection, send/cancel/refresh, worker lifecycle, recoverable load errors, source event handling, typed `on_widget_action` event handler (EditPrompt, Reload, FollowBottomChanged/Jump row). |
 | `src/state.rs` | Presentation layer around opencode-kit's canonical `Message` values (stored in a plain `Vec` to avoid mutating `Transcript::messages` directly and staling its private incremental index). `SessionDoc` caches per-message version stamps plus receive-time signatures and user attachment snapshots (`MessageSnapshots`), so replacements never recompute old hashes or reread overwritten globals. Defines `SourceEvent`/`SourceMessage`/`SourceCommand`/`WidgetAction`, redacted URL origins. |
 | `src/source.rs` | Worker-thread data sources. Demo parses fixture JSON with `opencode_kit::model::parse_wire_page` and schedules streaming deltas. Live uses `opencode_kit::client::{Server, Prompt}` with bounded-timeout requests, worker-side page snapshot/digest work, generation-tagged events with pre-send cancellation checks, inline message reads, polling, delayed post-cancel refresh, and a `SourceHandle` with a short cooperative shutdown/join bound. |
 | `assets/*.json` | Demo conversation pages in OpenCode wire format. `demo_mock.json` is the clean default transcript: success notice card, `Test test` user card, collapsed `read_file src/transcript.rs` tool row, and streaming `Demo reply` assistant card. `demo_conversation.json` backs the separate sidebar session **Rich transcript fixtures**, preserving compaction, user Markdown + PNG attachment, reasoning/Markdown/code/diff/tool calls, shell note, notices, and error/retry fixtures. |
-| `src/widget.rs` | `ConversationWidget` (`#[derive(Widget)] #[widget(draw)]`, `SelfDrawn`): viewport/message `push_clip`/`pop_clip`, per-message layout/font cache, virtualized painting, hit regions, rounded panels, compact inline-code pills, slim 4px scrollbar thumb painted behind cards (larger invisible drag target; overlapping controls win clicks/hover while exposed slivers stay draggable), follow-bottom action reporting/jump request consumption, fold/copy controls, selection validation/clipboard, hover/toast, loading/empty/error states (bounded error panel), image painting via `Canvas::draw_image`. |
+| `src/widget.rs` | `ConversationWidget` (`#[derive(Widget)] #[widget(draw)]`, `SelfDrawn`): exposes typed `#[event] onaction: EventCallback<WidgetAction>` (replacing the old actions mpsc bridge), viewport/message `push_clip`/`pop_clip`, per-message layout/font cache, virtualized painting, hit regions, rounded panels, compact inline-code pills, slim 4px scrollbar thumb painted behind cards (larger invisible drag target; overlapping controls win clicks/hover while exposed slivers stay draggable), follow-bottom event reporting/jump request consumption, fold/copy controls, selection validation/clipboard, hover/toast, loading/empty/error states (bounded error panel), image painting via `Canvas::draw_image`. |
 | `src/layout.rs` | Pure message layout engine implementing the transcript redesign: compact mock type/vertical rhythm (~40px notice/tool rows, ~74px user card, ~325px assistant card, ~102px code block at 940px card width), white rounded cards, right-aligned blue user cards with icon buttons, blue-accented assistant cards with local HH:MM timestamps/regular-weight title/rounded capsule quote/inline-code chips/code blocks, standalone full-width icon tool cards with proportional subtle targets, success/error notice cards, reasoning/compaction/shell/error restyling, `Decor::Icon` emissions, lightweight syntax highlighting, plus prior lazy details, caps, selection helpers and tiny-width safety. |
 | `src/markdown.rs` | Small Markdown parser: ATX headings, paragraphs, bullets/numbered lists, quotes, rules, fenced/unclosed fences, inline code/bold/italic/strike/link. |
 | `src/text.rs` | `FontSet` with the mock logical type scale (13px body, 11px labels/footer/code, 12px meta, regular/medium 16px display headings) and OS-derived monospace family; on Linux prefers installed Lato (and Lato Medium for non-bold headings), while macOS/Windows keep OS UI families. Also `TextMetrics`, `CanvasMeasurer` (`Canvas::with_theme` + `set_font_spec`), deterministic `FixedMetrics` for tests, UTF-8-safe wrapping and character hit mapping. |
@@ -143,6 +144,14 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
   reserved strip. The 4px scrollbar thumb is painted before message cards at the
   card's right edge (inside a larger invisible hit track), so cards cover it and
   it only peeks through gaps like the mock.
+- **Typed widget events**: `ConversationWidget` declares `#[event] onaction:
+  EventCallback<WidgetAction>` and emits EditPrompt/Reload/FollowBottomChanged
+  with `self.onaction.emit(...)`. The XML `onaction="#on_widget_action"` binder
+  attaches the tree's `EventQueue`; emissions from draw or input hooks defer
+  until the runner drains them FIFO and flushes bindings/layout/redraw again, so
+  controller handlers never re-enter a borrowed widget. The worker → UI `inbox`
+  remains an mpsc channel; the old `actions` mpsc and `ConversationBridge.actions`
+  field are removed.
 - **Images & attachment snapshots**: the rich fixture session's first user
   message carries an inline PNG attachment (`layout-sketch.png`). Worker/receive-time
   `MessageSnapshots` capture per-message signatures and user attachment slices
@@ -306,7 +315,7 @@ decode PNG attachments into RSFusion's `RgbaImage`.
 
 ## Tests
 
-`cargo test` covers 120 headless tests, including targeted regressions for this pass:
+`cargo test` covers 126 headless tests, including targeted regressions for this pass:
 - text wrapping, long unbreakable words, UTF-8/emoji boundaries, code wrapping,
   char hit mapping, ellipsis;
 - markdown parsing (fences/unclosed fences, headings, lists, quotes, inline
@@ -360,8 +369,14 @@ decode PNG attachments into RSFusion's `RgbaImage`.
   geometry, scrollbar controls-win-over-hit-strip ordering + exposed thumb drag,
   timestamp formatting (offsets, missing/zero, TZif parser), mock light palette
   tokens and contrast pairs, syntax keyword/string runs, clean default fixture
-  and rich-session reachability, icon decode/tint/cache/clear tests, widget icon
-  draw_image theme changes, and theme refresh invalidating the icon cache.
+  and rich-session reachability, icon decode/tint/cache/clear tests (test-only
+  thread-isolated cache keys so parallel icon tests stay deterministic), widget
+  icon draw_image theme changes, and theme refresh invalidating the icon cache;
+- typed `ConversationWidget` events: `EVENT_NAMES` registry check, EventCallback
+  capture of emitted FollowBottomChanged/EditPrompt/Reload actions without any
+  mpsc channel, and a runner `flush_view_public` integration test proving
+  deferred input and draw-time FollowBottomChanged events update the native
+  Jump-to-latest button visibility only after the FIFO queue drains and flushes.
 
 `cargo clippy --all-targets` is clean for this crate (the only warning is the
 upstream `net-trust` deprecated `rustls::crypto::ring::default_provider` call).

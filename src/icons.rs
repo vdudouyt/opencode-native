@@ -72,6 +72,10 @@ struct CacheKey {
     b: u8,
     w: i32,
     h: i32,
+    /// Isolate parallel unit tests (which share this process-global cache and
+    /// exercise theme-refresh clearing) without changing production caching.
+    #[cfg(test)]
+    thread: std::thread::ThreadId,
 }
 
 struct IconCache {
@@ -142,6 +146,8 @@ pub fn icon_image(
         b,
         w,
         h,
+        #[cfg(test)]
+        thread: std::thread::current().id(),
     };
     {
         let guard = cache().lock().ok()?;
@@ -179,13 +185,23 @@ pub fn clear_cache() {
     CLEAR_COUNT.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut guard) = cache().lock() {
         guard.raw.clear();
+        #[cfg(test)]
+        {
+            let current = std::thread::current().id();
+            guard.tinted.retain(|key, _| key.thread != current);
+        }
+        #[cfg(not(test))]
         guard.tinted.clear();
     }
 }
 
 #[cfg(test)]
 pub(crate) fn cache_len() -> usize {
-    cache().lock().map(|guard| guard.tinted.len()).unwrap_or(0)
+    let current = std::thread::current().id();
+    cache()
+        .lock()
+        .map(|guard| guard.tinted.keys().filter(|key| key.thread == current).count())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

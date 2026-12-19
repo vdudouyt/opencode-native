@@ -837,7 +837,8 @@ pub struct SourceMessage {
     pub event: SourceEvent,
 }
 
-/// App-level actions emitted by the self-drawn conversation widget.
+/// App-level actions emitted by the self-drawn conversation widget through its
+/// typed `#[event] onaction` callback (drained by the runner's deferred queue).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WidgetAction {
     EditPrompt {

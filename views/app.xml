@@ -28,7 +28,7 @@
                     <Button onclick="#refresh_theme">Refresh theme</Button>
                 </HStack>
                 <HLine/>
-                <crate::widget::ConversationWidget document="{{ document }}" hstretch="true" vstretch="true"/>
+                <crate::widget::ConversationWidget document="{{ document }}" onaction="#on_widget_action" hstretch="true" vstretch="true"/>
                 <HStack spacing="8" if="show_jump_latest">
                     <Spacer/>
                     <Button if="show_jump_latest" onclick="#jump_to_latest">↓ Jump to latest</Button>
@@ -51,5 +51,4 @@
     </VStack>
     <Shortcut key="F5" onpressed="#refresh"/>
     <mpsc name="inbox" onmessage="#on_source_message"/>
-    <mpsc name="actions" onmessage="#on_widget_action"/>
 </MainWindow>

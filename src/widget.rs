@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rsfusion::canvas::{Canvas, SelfDrawn};
-use rsfusion::core::Widget;
+use rsfusion::core::{EventCallback, Widget};
 use rsfusion::input::KeyEvent;
 use rsfusion::shortcut::Key;
 
@@ -58,7 +58,6 @@ pub struct ConversationBridge {
     pub view: ConversationViewState,
     pub palette: Palette,
     pub theme: rsfusion::theme::Theme,
-    pub actions: Option<rsfusion::mpsc::Sender<WidgetAction>>,
     pub status: String,
     /// App-level request (native "Jump to latest" button) consumed on next draw.
     pub jump_to_latest: bool,
@@ -72,7 +71,6 @@ impl Default for ConversationBridge {
             view: ConversationViewState::Loading,
             palette: Palette::default(),
             theme: rsfusion::theme::Theme::light(),
-            actions: None,
             status: String::new(),
             jump_to_latest: false,
         }
@@ -117,6 +115,8 @@ enum Pick {
 pub struct ConversationWidget {
     #[prop(state)]
     document: Rc<RefCell<ConversationBridge>>,
+    #[event]
+    onaction: EventCallback<WidgetAction>,
 
     // Cached layout state (message-local layouts reused across frames).
     current_doc: Option<DocRef>,
@@ -155,6 +155,7 @@ impl Default for ConversationWidget {
     fn default() -> Self {
         Self {
             document: Rc::new(RefCell::new(ConversationBridge::default())),
+            onaction: EventCallback::default(),
             current_doc: None,
             session_id: String::new(),
             cache: HashMap::new(),
@@ -202,12 +203,9 @@ impl ConversationWidget {
             return;
         }
         self.reported_follow_bottom = self.follow_bottom;
-        let action = WidgetAction::FollowBottomChanged {
+        self.onaction.emit(WidgetAction::FollowBottomChanged {
             follow_bottom: self.follow_bottom,
-        };
-        if let Some(tx) = self.document.borrow().actions.clone() {
-            let _ = tx.send(action);
-        }
+        });
     }
 
     fn set_toast(&mut self, text: impl Into<String>) {
@@ -415,13 +413,6 @@ impl ConversationWidget {
         let visual_x = (card_right - SCROLLBAR_CARD_INSET)
             .clamp(0, (self.viewport_w - visual_w).max(0));
         Rect::new(visual_x, thumb.y, visual_w, thumb.height)
-    }
-
-    fn send_action(&self, action: WidgetAction) {
-        let bridge = self.document.borrow();
-        if let Some(tx) = &bridge.actions {
-            let _ = tx.send(action);
-        }
     }
 
     fn message_at_doc_y(&self, doc_y: i32) -> Option<&PositionedMessage> {
@@ -667,14 +658,14 @@ impl ConversationWidget {
                 true
             }
             ControlKind::EditPrompt { text } => {
-                self.send_action(WidgetAction::EditPrompt {
+                self.onaction.emit(WidgetAction::EditPrompt {
                     text: text.to_string(),
                 });
                 self.set_toast("Loaded prompt into the composer");
                 true
             }
             ControlKind::Reload => {
-                self.send_action(WidgetAction::Reload);
+                self.onaction.emit(WidgetAction::Reload);
                 self.set_toast("Reloading…");
                 true
             }
@@ -683,7 +674,7 @@ impl ConversationWidget {
 
     fn handle_error_reload(&mut self, x: i32, y: i32) -> bool {
         if self.reload_rect.contains(x, y) {
-            self.send_action(WidgetAction::Reload);
+            self.onaction.emit(WidgetAction::Reload);
             self.set_toast("Reloading…");
             true
         } else {
@@ -1472,11 +1463,27 @@ mod tests {
             view: ConversationViewState::Ready,
             palette: Palette::default(),
             theme: rsfusion::theme::Theme::light(),
-            actions: None,
             status: String::new(),
             jump_to_latest: false,
         };
         ConversationWidget::new(Rc::new(RefCell::new(bridge)))
+    }
+
+    /// Bind the widget's typed `#[event]` callback to an inspectable sink.
+    /// Outside an active runner queue `emit` delivers directly, so tests can
+    /// assert exact action sequences without any mpsc channel.
+    fn capture_actions(widget: &mut ConversationWidget) -> Rc<RefCell<Vec<WidgetAction>>> {
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&actions);
+        widget.onaction = EventCallback::new(move |action| sink.borrow_mut().push(action));
+        actions
+    }
+
+    #[test]
+    fn conversation_widget_exposes_typed_onaction_event_field() {
+        use rsfusion::decl::FromAttrs;
+        assert!(ConversationWidget::EVENT_NAMES.contains(&"onaction"));
+        assert!(!ConversationWidget::STATE_PROP_NAMES.contains(&"onaction"));
     }
 
     #[test]
@@ -1958,6 +1965,7 @@ mod tests {
     fn scrollbar_hit_strip_yields_to_controls_and_keeps_exposed_slivers_draggable() {
         let seed = demo_seed(crate::source::DEMO_SESSION_ID);
         let mut widget = make_widget(seed.messages);
+        let actions = capture_actions(&mut widget);
         widget.viewport_w = 900;
         widget.viewport_h = 360;
         let bridge_rc = Rc::clone(&widget.document);
@@ -1969,6 +1977,8 @@ mod tests {
         widget.follow_bottom = false;
         widget.scroll_y = 0;
         widget.clamp_scroll_and_follow();
+        // Setup itself reports the detached state; only later clicks matter here.
+        actions.borrow_mut().clear();
         let (track, thumb, _) = widget.scroll_geometry().expect("scrollbar");
         let visual = widget.scrollbar_visual_rect(thumb);
 
@@ -2010,6 +2020,12 @@ mod tests {
                 .as_ref()
                 .is_some_and(|t| t.text.contains("Loaded prompt")),
             "Edit action should have fired"
+        );
+        assert_eq!(
+            *actions.borrow(),
+            vec![WidgetAction::EditPrompt {
+                text: "Test test".into()
+            }]
         );
         widget.on_mouse_up(px, py);
 
@@ -2164,8 +2180,7 @@ mod tests {
     fn follow_state_is_reported_and_jump_to_latest_request_scrolls_to_bottom() {
         let seed = demo_seed(crate::source::DEMO_SESSION_ID);
         let mut widget = make_widget(seed.messages);
-        let (tx, rx) = rsfusion::mpsc::channel::<WidgetAction>();
-        widget.document.borrow_mut().actions = Some(tx);
+        let actions = capture_actions(&mut widget);
         widget.viewport_w = 620;
         widget.viewport_h = 320;
         let theme = widget.document.borrow().theme.clone();
@@ -2173,26 +2188,30 @@ mod tests {
         widget.draw(&mut canvas);
         assert!(widget.follow_bottom);
         assert!(widget.max_scroll() > 0);
-        assert!(rx.try_recv().is_err(), "no initial action while following");
+        assert!(
+            actions.borrow().is_empty(),
+            "no initial action while following"
+        );
 
         widget.on_mouse_wheel(0, 0, 0, 2);
         assert!(!widget.follow_bottom);
         assert_eq!(
-            rx.try_recv(),
-            Ok(WidgetAction::FollowBottomChanged {
+            *actions.borrow(),
+            vec![WidgetAction::FollowBottomChanged {
                 follow_bottom: false
-            })
+            }]
         );
+        actions.borrow_mut().clear();
 
         widget.document.borrow_mut().jump_to_latest = true;
         widget.draw(&mut canvas);
         assert!(widget.follow_bottom);
         assert_eq!(widget.scroll_y, widget.max_scroll());
         assert_eq!(
-            rx.try_recv(),
-            Ok(WidgetAction::FollowBottomChanged {
+            *actions.borrow(),
+            vec![WidgetAction::FollowBottomChanged {
                 follow_bottom: true
-            })
+            }]
         );
     }
 
@@ -2220,8 +2239,7 @@ mod tests {
     #[test]
     fn huge_error_panel_keeps_retry_reachable() {
         let mut widget = make_widget(Vec::new());
-        let (tx, rx) = rsfusion::mpsc::channel::<WidgetAction>();
-        widget.document.borrow_mut().actions = Some(tx);
+        let actions = capture_actions(&mut widget);
         widget.document.borrow_mut().view = ConversationViewState::Error {
             message: "x".repeat(50_000) + "\n" + &"line\n".repeat(5000),
         };
@@ -2243,7 +2261,7 @@ mod tests {
         assert!(widget.messages.is_empty());
         // Draw-level path accepts the reload action at the reachable button.
         widget.on_mouse_down(r.x + r.width / 2, r.y + r.height / 2);
-        assert!(matches!(rx.try_recv(), Ok(WidgetAction::Reload)));
+        assert_eq!(*actions.borrow(), vec![WidgetAction::Reload]);
     }
 
     #[test]
@@ -2307,8 +2325,7 @@ mod tests {
     #[test]
     fn follow_state_resets_when_content_stops_overflowing() {
         let mut widget = make_widget(Vec::new());
-        let (tx, rx) = rsfusion::mpsc::channel::<WidgetAction>();
-        widget.document.borrow_mut().actions = Some(tx);
+        let actions = capture_actions(&mut widget);
         widget.viewport_w = 500;
         widget.viewport_h = 320;
         widget.content_height = 1000;
@@ -2319,11 +2336,12 @@ mod tests {
         widget.on_mouse_wheel(0, 0, 0, 2);
         assert!(!widget.follow_bottom);
         assert_eq!(
-            rx.try_recv(),
-            Ok(WidgetAction::FollowBottomChanged {
+            *actions.borrow(),
+            vec![WidgetAction::FollowBottomChanged {
                 follow_bottom: false
-            })
+            }]
         );
+        actions.borrow_mut().clear();
 
         // Viewport grows taller than content -> follow true, y=0, report true.
         widget.viewport_h = 1200;
@@ -2331,11 +2349,12 @@ mod tests {
         assert!(widget.follow_bottom);
         assert_eq!(widget.scroll_y, 0);
         assert_eq!(
-            rx.try_recv(),
-            Ok(WidgetAction::FollowBottomChanged {
+            *actions.borrow(),
+            vec![WidgetAction::FollowBottomChanged {
                 follow_bottom: true
-            })
+            }]
         );
+        actions.borrow_mut().clear();
 
         // Transcript shrinks below viewport height -> same reset/report.
         widget.viewport_h = 320;
@@ -2345,20 +2364,21 @@ mod tests {
         widget.on_mouse_wheel(0, 0, 0, 2);
         assert!(!widget.follow_bottom);
         assert_eq!(
-            rx.try_recv(),
-            Ok(WidgetAction::FollowBottomChanged {
+            *actions.borrow(),
+            vec![WidgetAction::FollowBottomChanged {
                 follow_bottom: false
-            })
+            }]
         );
+        actions.borrow_mut().clear();
         widget.content_height = 200;
         widget.clamp_scroll_and_follow();
         assert!(widget.follow_bottom);
         assert_eq!(widget.scroll_y, 0);
         assert_eq!(
-            rx.try_recv(),
-            Ok(WidgetAction::FollowBottomChanged {
+            *actions.borrow(),
+            vec![WidgetAction::FollowBottomChanged {
                 follow_bottom: true
-            })
+            }]
         );
     }
 
@@ -2366,8 +2386,7 @@ mod tests {
     fn transition_from_ready_to_non_ready_state_resets_detached_follow_state() {
         let seed = demo_seed(crate::source::DEMO_SESSION_ID);
         let mut widget = make_widget(seed.messages);
-        let (tx, rx) = rsfusion::mpsc::channel::<WidgetAction>();
-        widget.document.borrow_mut().actions = Some(tx);
+        let actions = capture_actions(&mut widget);
         widget.viewport_w = 620;
         widget.viewport_h = 320;
         let theme = widget.document.borrow().theme.clone();
@@ -2388,21 +2407,23 @@ mod tests {
             widget.on_mouse_wheel(0, 0, 0, 2);
             assert!(!widget.follow_bottom);
             assert_eq!(
-                rx.try_recv(),
-                Ok(WidgetAction::FollowBottomChanged {
+                *actions.borrow(),
+                vec![WidgetAction::FollowBottomChanged {
                     follow_bottom: false
-                })
+                }]
             );
+            actions.borrow_mut().clear();
             widget.document.borrow_mut().view = state;
             widget.draw(&mut canvas);
             assert!(widget.follow_bottom);
             assert_eq!(widget.scroll_y, 0);
             assert_eq!(
-                rx.try_recv(),
-                Ok(WidgetAction::FollowBottomChanged {
+                *actions.borrow(),
+                vec![WidgetAction::FollowBottomChanged {
                     follow_bottom: true
-                })
+                }]
             );
+            actions.borrow_mut().clear();
         }
     }
 
