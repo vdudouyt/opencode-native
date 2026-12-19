@@ -166,40 +166,6 @@
           "text": "The retry reached the provider but the stream closed early."
         }
       ]
-    },
-    {
-      "id": "msg_demo_user3",
-      "type": "user",
-      "time": {
-        "created": 7000
-      },
-      "text": "Try once more and stream the summary incrementally."
-    },
-    {
-      "id": "msg_demo_stream",
-      "type": "assistant",
-      "time": {
-        "created": 7100
-      },
-      "model": {
-        "id": "claude-sonnet-4-5",
-        "providerID": "anthropic"
-      },
-      "agent": "build",
-      "content": [
-        {
-          "type": "reasoning",
-          "text": "The last attempt failed at the transport layer. A fresh request should use a smaller summary and keep the cache warm.",
-          "time": {
-            "created": 7100,
-            "completed": 7350
-          }
-        },
-        {
-          "type": "text",
-          "text": "Here is the incremental summary:\n\n## Cached layout\n\nThe widget now lays out each message once"
-        }
-      ]
     }
   ]
 }

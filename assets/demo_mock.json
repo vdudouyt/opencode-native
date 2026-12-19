@@ -1,0 +1,75 @@
+{
+  "data": [
+    {
+      "id": "msg_demo_ready",
+      "type": "system",
+      "time": {
+        "created": 1797687060000
+      },
+      "text": "Everything is ready for review."
+    },
+    {
+      "id": "msg_demo_user3",
+      "type": "user",
+      "time": {
+        "created": 1797687070000
+      },
+      "text": "Test test"
+    },
+    {
+      "id": "msg_demo_tool",
+      "type": "assistant",
+      "time": {
+        "created": 1797687100000,
+        "completed": 1797687110000
+      },
+      "model": {
+        "id": "claude-sonnet-4-5",
+        "providerID": "anthropic"
+      },
+      "agent": "build",
+      "content": [
+        {
+          "type": "tool",
+          "id": "prt_demo_read",
+          "name": "read_file",
+          "state": {
+            "status": "completed",
+            "input": {
+              "filePath": "src/transcript.rs"
+            },
+            "content": [
+              {
+                "type": "text",
+                "text": "// transcript rendering helpers\n"
+              }
+            ]
+          },
+          "time": {
+            "created": 1797687100000,
+            "ran": 1797687101000,
+            "completed": 1797687110000
+          }
+        }
+      ]
+    },
+    {
+      "id": "msg_demo_stream",
+      "type": "assistant",
+      "time": {
+        "created": 1797687120000
+      },
+      "model": {
+        "id": "claude-sonnet-4-5",
+        "providerID": "anthropic"
+      },
+      "agent": "build",
+      "content": [
+        {
+          "type": "text",
+          "text": "### Demo reply\n\nI received your message:\n\n> Test test\n\nThis response is streamed from a background worker thread and delivered through RSFusion's `mpsc` wake channel. Try folding reasoning, expanding the tool card, dragging to select text, or pressing `Ctrl/Cmd+C` to copy the selection.\n\n```rust\nfn reply() -> &'static str {\n    \"streamed from the local demo source\"\n}\n```"
+        }
+      ]
+    }
+  ]
+}

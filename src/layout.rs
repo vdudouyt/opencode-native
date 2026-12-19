@@ -20,6 +20,7 @@ use opencode_kit::model::{
     Part, ReasoningText, ToolStatus,
 };
 
+use crate::icons::Icon;
 use crate::image::{DecodedImage, decode_attachment_cached};
 use crate::markdown::{InlineSpan, InlineStyle, MarkdownBlock, parse_markdown};
 use crate::text::{
@@ -53,6 +54,26 @@ pub const MAX_TOOL_TITLE_CHARS: usize = 512;
 pub const MAX_REASONING_SUMMARY_CHARS: usize = 200;
 /// Reasoning header counts exact chars up to this cap, then shows "N+ chars".
 pub const MAX_REASONING_COUNTED_CHARS: usize = 4096;
+
+// Transcript redesign geometry (mock uses 14px card margins, 10px radii and
+// compact 10-14px card padding/leading at the 940px card width).
+pub(crate) const CARD_MARGIN: i32 = 14;
+const CARD_RADIUS: i32 = 10;
+const ICON_CHEVRON: i32 = 11;
+/// Tool rows use a slightly bolder, larger chevron than reasoning toggles.
+pub(crate) const ICON_TOOL_CHEVRON: i32 = 13;
+/// Button glyphs (Copy/Edit) are compact; the masks fill most of the box.
+pub(crate) const ICON_SMALL: i32 = 11;
+/// Notice/error/compaction status icons (circle mask has ~1px transparent
+/// inset, yielding the mock's ~13px visible check/alert target).
+pub(crate) const ICON_MEDIUM: i32 = 15;
+pub(crate) const ICON_STATUS: i32 = 14;
+pub(crate) const ICON_TOOL: i32 = 15;
+pub(crate) const ICON_REASONING: i32 = 12;
+pub(crate) const ICON_STATE: i32 = 16;
+const BUTTON_PAD_X: i32 = 6;
+const BUTTON_ICON_GAP: i32 = 3;
+const CONTROL_GAP: i32 = 6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rect {
@@ -118,6 +139,11 @@ pub enum Decor {
         rect: Rect,
         image: RgbaImage,
     },
+    Icon {
+        rect: Rect,
+        icon: Icon,
+        role: PaletteRole,
+    },
 }
 
 impl Decor {
@@ -126,7 +152,8 @@ impl Decor {
             Decor::Panel { rect, .. }
             | Decor::Fill { rect, .. }
             | Decor::Dot { rect, .. }
-            | Decor::Image { rect, .. } => *rect,
+            | Decor::Image { rect, .. }
+            | Decor::Icon { rect, .. } => *rect,
             Decor::Line { x1, y1, x2, y2, .. } => Rect::new(
                 (*x1).min(*x2),
                 (*y1).min(*y2),
@@ -432,6 +459,59 @@ pub fn layout_message(
 
 // ── Shared layout helpers ─────────────────────────────────────────────────
 
+fn margin_for(width: i32) -> i32 {
+    if width >= 240 {
+        CARD_MARGIN
+    } else if width >= 24 {
+        4
+    } else {
+        0
+    }
+}
+
+fn pad_for(card_w: i32) -> i32 {
+    if card_w >= 360 {
+        14
+    } else if card_w >= 160 {
+        10
+    } else if card_w >= 60 {
+        6
+    } else if card_w >= 16 {
+        2
+    } else {
+        0
+    }
+}
+
+/// Compact transcript-redesign line boxes: 20px body/code leading (code is
+/// ~20px per line as in the mock), 16px small labels/footer, and ~22px
+/// regular-weight headings. Taking `max(metrics_height, target)` keeps larger
+/// OS/high-contrast metrics readable without bloating the mock scale.
+fn line_height_for(metrics: &mut dyn TextMetrics, style: FontStyle) -> i32 {
+    let measured = metrics.font_metrics(style).height.max(1);
+    match style {
+        FontStyle::Body
+        | FontStyle::BodyBold
+        | FontStyle::BodyItalic
+        | FontStyle::BodyBoldItalic => measured.max(20),
+        FontStyle::Code | FontStyle::CodeBold => measured.max(20),
+        FontStyle::Small
+        | FontStyle::SmallBold
+        | FontStyle::SmallItalic
+        | FontStyle::SmallBoldItalic
+        | FontStyle::Meta => measured.max(16),
+        FontStyle::H1 => measured.max(24),
+        FontStyle::H2 | FontStyle::H3 => measured.max(22),
+    }
+}
+
+fn push_icon(out: &mut MessageLayout, icon: Icon, rect: Rect, role: PaletteRole, max_right: i32) {
+    if rect.width > 0 && rect.height > 0 && rect.x >= 0 && rect.y >= 0 && rect.right() <= max_right
+    {
+        out.decor.push(Decor::Icon { rect, icon, role });
+    }
+}
+
 fn panel(rect: Rect, radius: i32, fill: Option<PaletteRole>, border: Option<PaletteRole>) -> Decor {
     Decor::Panel {
         rect,
@@ -450,7 +530,7 @@ fn add_spans_line(
     base_font: FontStyle,
 ) -> i32 {
     let fm = metrics.font_metrics(base_font);
-    let line_h = fm.height.max(1);
+    let line_h = line_height_for(metrics, base_font);
     let mut runs = Vec::new();
     let mut cx = x;
     let mut width = 0i32;
@@ -554,7 +634,7 @@ fn push_wrapped_lines(
     selectable_block: Option<usize>,
 ) -> (i32, i32) {
     let fm = metrics.font_metrics(base_font);
-    let line_h = fm.height.max(1);
+    let line_h = line_height_for(metrics, base_font);
     let mut y = start_y;
     let mut max_width = 0i32;
     let (wrapped, hidden) = cap_wrapped_lines(wrapped, MAX_BLOCK_VISUAL_LINES);
@@ -599,11 +679,12 @@ fn push_wrapped_lines(
         let msg = format!("… {hidden} more wrapped line(s) truncated");
         let marker_font = FontStyle::SmallItalic;
         let mfm = metrics.font_metrics(marker_font);
+        let mh = line_height_for(metrics, marker_font);
         let w = metrics.width(marker_font, &msg);
         out.lines.push(TextLine {
             x,
             y,
-            height: mfm.height.max(1),
+            height: mh,
             ascent: mfm.ascent,
             width: w,
             runs: vec![TextRun {
@@ -619,7 +700,7 @@ fn push_wrapped_lines(
             selectable: None,
         });
         max_width = max_width.max(w);
-        y += mfm.height.max(1);
+        y += mh;
     }
     let _ = shown;
     (y - start_y, max_width)
@@ -654,39 +735,70 @@ fn layout_wrapped_block(
     push_wrapped_lines(out, metrics, wrapped, x, y, base_font, block)
 }
 
-fn chip_size(label: &str, font: FontStyle, metrics: &mut dyn TextMetrics) -> (i32, i32) {
-    let fm = metrics.font_metrics(font);
-    let tw = metrics.width(font, label);
-    (tw + 16, fm.height + 8)
+fn button_size(label: &str, icon: Option<Icon>, metrics: &mut dyn TextMetrics) -> (i32, i32) {
+    let fm = metrics.font_metrics(FontStyle::Small);
+    let tw = metrics.width(FontStyle::Small, label);
+    let icon_w = if icon.is_some() {
+        ICON_SMALL + BUTTON_ICON_GAP
+    } else {
+        0
+    };
+    (
+        tw + icon_w + BUTTON_PAD_X * 2,
+        (fm.height + 10).max(26),
+    )
 }
 
-fn add_chip(
+#[allow(clippy::too_many_arguments)]
+fn add_button_control(
     out: &mut MessageLayout,
     metrics: &mut dyn TextMetrics,
     x: i32,
     y: i32,
     label: &str,
+    icon: Option<Icon>,
     kind: ControlKind,
-    role: PaletteRole,
+    text_role: PaletteRole,
+    icon_role: PaletteRole,
     font: FontStyle,
+    max_right: i32,
 ) -> (i32, i32) {
     let fm = metrics.font_metrics(font);
     let tw = metrics.width(font, label);
-    let w = tw + 16;
-    let h = fm.height + 8;
+    let icon_w = if icon.is_some() {
+        ICON_SMALL + BUTTON_ICON_GAP
+    } else {
+        0
+    };
+    let w = tw + icon_w + BUTTON_PAD_X * 2;
+    let h = (fm.height + 10).max(26);
+    if x < 0 || x.saturating_add(w) > max_right || w <= 0 {
+        return (w, h);
+    }
     let rect = Rect::new(x, y, w, h);
     out.decor.push(panel(
         rect,
-        6,
+        7,
         Some(PaletteRole::ControlBg),
         Some(PaletteRole::ControlBorder),
     ));
+    let mut text_x = x + BUTTON_PAD_X;
+    if let Some(icon) = icon {
+        let irect = Rect::new(
+            x + BUTTON_PAD_X,
+            y + (h - ICON_SMALL).max(0) / 2,
+            ICON_SMALL,
+            ICON_SMALL,
+        );
+        push_icon(out, icon, irect, icon_role, max_right);
+        text_x += ICON_SMALL + BUTTON_ICON_GAP;
+    }
     add_spans_line(
         out,
         metrics,
-        x + 8,
-        y + 4,
-        &[StyledText::new(label, font, role)],
+        text_x,
+        y + (h - fm.height).max(0) / 2,
+        &[StyledText::new(label, font, text_role)],
         font,
     );
     out.controls.push(Control { rect, kind });
@@ -728,7 +840,7 @@ fn styled_from_inline(
             InlineStyle::Link => StyledText {
                 text: span.text.clone(),
                 font: base_font,
-                role: PaletteRole::AccentText,
+                role: PaletteRole::AccentLabel,
                 background: None,
                 underline: true,
             },
@@ -754,16 +866,22 @@ fn layout_markdown_blocks(
     let mut first = true;
     let shown_blocks = blocks.len().min(MAX_MARKDOWN_BLOCKS);
     let mut truncated_blocks = false;
+    let mut prev_was_code = false;
+    let mut prev_was_heading = false;
+    let mut prev_was_quote = false;
 
     for (block_idx, block) in blocks.iter().enumerate() {
         if block_idx >= shown_blocks {
             truncated_blocks = true;
             break;
         }
+        let is_code = matches!(block, MarkdownBlock::Code { .. });
+        let is_heading = matches!(block, MarkdownBlock::Heading { .. });
+        let is_quote = matches!(block, MarkdownBlock::Quote { .. });
         match block {
             MarkdownBlock::Heading { level, spans } => {
                 if !first {
-                    y += 6;
+                    y += 8;
                 }
                 let font = match level {
                     1 => FontStyle::H1,
@@ -776,17 +894,67 @@ fn layout_markdown_blocks(
                 let (h, _) = layout_wrapped_block(
                     out, next_block, metrics, &styled, x, y, width, font, true,
                 );
-                y += h + 6;
+                y += h + 2;
                 first = false;
             }
             MarkdownBlock::Paragraph { spans } => {
                 if !first {
-                    y += 6;
+                    // Measured mock rhythm: heading→body 13px total after
+                    // heading's own 2px trailing gap, quote→body 12px split
+                    // across the quote's 5px trailing gap, code→footer 12px.
+                    y += if prev_was_heading {
+                        11
+                    } else if prev_was_code {
+                        12
+                    } else if prev_was_quote {
+                        7
+                    } else {
+                        8
+                    };
                 }
-                let styled =
-                    styled_from_inline(spans, base_font, base_role, code_role, inline_code_role);
+                // The mock's post-code footer paragraph is smaller muted
+                // text (11px), while inline body paragraphs stay 13px.
+                let footer_after_code = prev_was_code && base_role == PaletteRole::Text;
+                let paragraph_font = if footer_after_code {
+                    FontStyle::Small
+                } else {
+                    base_font
+                };
+                let paragraph_role = if prev_was_code {
+                    match base_role {
+                        PaletteRole::Text => PaletteRole::TextMuted,
+                        PaletteRole::UserText => PaletteRole::UserMuted,
+                        other => other,
+                    }
+                } else {
+                    base_role
+                };
+                let paragraph_inline_role = if prev_was_code {
+                    match base_role {
+                        PaletteRole::Text => PaletteRole::TextMuted,
+                        PaletteRole::UserText => PaletteRole::UserMuted,
+                        _ => inline_code_role,
+                    }
+                } else {
+                    inline_code_role
+                };
+                let styled = styled_from_inline(
+                    spans,
+                    paragraph_font,
+                    paragraph_role,
+                    code_role,
+                    paragraph_inline_role,
+                );
                 let (h, _) = layout_wrapped_block(
-                    out, next_block, metrics, &styled, x, y, width, base_font, true,
+                    out,
+                    next_block,
+                    metrics,
+                    &styled,
+                    x,
+                    y,
+                    width,
+                    paragraph_font,
+                    true,
                 );
                 y += h;
                 first = false;
@@ -797,9 +965,9 @@ fn layout_markdown_blocks(
                 spans,
             } => {
                 if !first {
-                    y += 3;
+                    y += 4;
                 }
-                let indent_px = (*indent).min(8) as i32 * 12;
+                let indent_px = (*indent).min(8) as i32 * 16;
                 let x0 = x + indent_px;
                 let w0 = (width - indent_px).max(8);
                 let styled =
@@ -811,11 +979,16 @@ fn layout_markdown_blocks(
             }
             MarkdownBlock::Quote { spans } => {
                 if !first {
-                    y += 6;
+                    y += 5;
                 }
+                let quote_role = match base_role {
+                    PaletteRole::UserText => PaletteRole::UserMuted,
+                    PaletteRole::ReasoningText => PaletteRole::ReasoningText,
+                    _ => PaletteRole::TextMuted,
+                };
                 let styled =
-                    styled_from_inline(spans, base_font, base_role, code_role, inline_code_role);
-                let inner_w = width.saturating_sub(14).max(1);
+                    styled_from_inline(spans, base_font, quote_role, code_role, inline_code_role);
+                let inner_w = width.saturating_sub(16).max(1);
                 let capped = cap_styled_spans(
                     &styled,
                     MAX_BLOCK_CHARS,
@@ -826,28 +999,34 @@ fn layout_markdown_blocks(
                     wrap_styled(&capped, inner_w, metrics),
                     MAX_BLOCK_VISUAL_LINES,
                 );
-                let fm = metrics.font_metrics(base_font);
-                let line_h = fm.height.max(1);
+                let line_h = line_height_for(metrics, base_font);
                 let base_h = (wrapped.len() as i32).saturating_mul(line_h);
                 let marker = hidden > 0;
                 let marker_font = FontStyle::SmallItalic;
                 let marker_h = if marker {
-                    metrics.font_metrics(marker_font).height.max(1)
+                    line_height_for(metrics, marker_font)
                 } else {
                     0
                 };
                 let h = base_h + marker_h;
-                out.decor.push(Decor::Fill {
-                    rect: Rect::new(x, y, 3.min(width).max(1), h.max(1)),
-                    role: PaletteRole::Accent,
-                });
+                // Capsule-ended quote bar (rounded panel rather than a square
+                // fill/rect).
+                // 4px wide / radius-2 renders as a visible rounded capsule
+                // on Qt at 1x (3px radius-2 clamped to square corners).
+                out.decor.push(panel(
+                    Rect::new(x, y + 1, 4.min(width).max(1), (h - 2).max(1)),
+                    2,
+                    Some(PaletteRole::Accent),
+                    None,
+                ));
                 let block = *next_block;
                 *next_block += 1;
+                let text_offset = 10.min(width.saturating_sub(1));
                 let (pushed_h, _) = push_wrapped_lines(
                     out,
                     metrics,
                     wrapped,
-                    x + 12.min(width.saturating_sub(1)),
+                    x + text_offset,
                     y,
                     base_font,
                     Some(block),
@@ -856,7 +1035,7 @@ fn layout_markdown_blocks(
                     add_spans_line(
                         out,
                         metrics,
-                        x + 12.min(width.saturating_sub(1)),
+                        x + text_offset,
                         y + pushed_h,
                         &[StyledText::new(
                             format!("… {hidden} more wrapped line(s) truncated"),
@@ -866,19 +1045,19 @@ fn layout_markdown_blocks(
                         marker_font,
                     );
                 }
-                y += h + 6;
+                y += h + 5;
                 first = false;
             }
             MarkdownBlock::Code { language, code } => {
                 if !first {
-                    y += 6;
+                    y += 7;
                 }
                 y += layout_code_block(out, next_block, metrics, x, y, width, language, code);
                 first = false;
             }
             MarkdownBlock::Rule => {
                 if !first {
-                    y += 6;
+                    y += 8;
                 }
                 out.decor.push(Decor::Line {
                     x1: x,
@@ -887,10 +1066,13 @@ fn layout_markdown_blocks(
                     y2: y + 4,
                     role: PaletteRole::Border,
                 });
-                y += 12;
+                y += 14;
                 first = false;
             }
         }
+        prev_was_code = is_code;
+        prev_was_heading = is_heading;
+        prev_was_quote = is_quote;
     }
     if truncated_blocks {
         if !first {
@@ -945,7 +1127,7 @@ fn layout_marker_block(
         MAX_BLOCK_VISUAL_LINES,
     );
     let fm = metrics.font_metrics(base_font);
-    let line_h = fm.height.max(1);
+    let line_h = line_height_for(metrics, base_font);
     let block = *next_block;
     *next_block += 1;
     let mut cy = y;
@@ -959,7 +1141,7 @@ fn layout_marker_block(
                 x: cx,
                 text: marker_text.clone(),
                 font: marker_font,
-                role: PaletteRole::AccentText,
+                role: PaletteRole::AccentLabel,
                 background: None,
                 underline: false,
                 width: w,
@@ -1062,7 +1244,229 @@ fn take_display_lines(text: &str, max_lines: usize) -> (Vec<&str>, bool) {
     (lines, has_more)
 }
 
+fn syntax_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "fn" | "let"
+            | "mut"
+            | "pub"
+            | "use"
+            | "impl"
+            | "struct"
+            | "enum"
+            | "match"
+            | "if"
+            | "else"
+            | "for"
+            | "in"
+            | "while"
+            | "loop"
+            | "return"
+            | "const"
+            | "static"
+            | "async"
+            | "await"
+            | "move"
+            | "where"
+            | "mod"
+            | "trait"
+            | "type"
+            | "unsafe"
+            | "true"
+            | "false"
+            | "self"
+            | "Self"
+            | "None"
+            | "Some"
+            | "Ok"
+            | "Err"
+            | "def"
+            | "class"
+            | "import"
+            | "from"
+            | "as"
+            | "with"
+            | "lambda"
+            | "function"
+            | "var"
+            | "new"
+            | "null"
+            | "True"
+            | "False"
+            | "export"
+            | "default"
+            | "package"
+            | "interface"
+            | "extends"
+            | "throws"
+            | "void"
+            | "int"
+            | "bool"
+    )
+}
+
+fn push_segment(out: &mut Vec<(String, PaletteRole)>, text: &str, role: PaletteRole) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some((last, last_role)) = out.last_mut()
+        && *last_role == role
+    {
+        last.push_str(text);
+        return;
+    }
+    out.push((text.to_string(), role));
+}
+
+fn syntax_segments(
+    line: &str,
+    language: &str,
+    base_role: PaletteRole,
+    muted_role: PaletteRole,
+) -> Vec<(String, PaletteRole)> {
+    let lang = language.to_ascii_lowercase();
+    let hash_comments = matches!(
+        lang.as_str(),
+        "py" | "python" | "sh" | "bash" | "shell" | "yaml" | "yml" | "toml" | "rb"
+    );
+    let slash_comments = matches!(
+        lang.as_str(),
+        "" | "rust"
+            | "rs"
+            | "c"
+            | "cpp"
+            | "c++"
+            | "js"
+            | "ts"
+            | "javascript"
+            | "typescript"
+            | "go"
+            | "java"
+            | "swift"
+            | "kt"
+    ) || !hash_comments;
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if slash_comments && ch == '/' && chars.get(i + 1) == Some(&'/') {
+            push_segment(&mut out, &chars[i..].iter().collect::<String>(), muted_role);
+            break;
+        }
+        if hash_comments && ch == '#' {
+            push_segment(&mut out, &chars[i..].iter().collect::<String>(), muted_role);
+            break;
+        }
+        if ch == '"' || ch == '\'' || ch == '`' {
+            let quote = ch;
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            push_segment(
+                &mut out,
+                &chars[start..i].iter().collect::<String>(),
+                PaletteRole::CodeString,
+            );
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let role = if syntax_keyword(&word) {
+                PaletteRole::CodeKeyword
+            } else {
+                base_role
+            };
+            push_segment(&mut out, &word, role);
+            continue;
+        }
+        // Punctuation/whitespace: treat some operators as muted accents.
+        let start = i;
+        i += 1;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '"' || c == '\'' || c == '`' || c == '_' || c.is_ascii_alphanumeric() {
+                break;
+            }
+            if slash_comments && c == '/' && chars.get(i + 1) == Some(&'/') {
+                break;
+            }
+            if hash_comments && c == '#' {
+                break;
+            }
+            i += 1;
+        }
+        let text: String = chars[start..i].iter().collect();
+        push_segment(&mut out, &text, base_role);
+    }
+    if out.is_empty() {
+        out.push((String::new(), base_role));
+    }
+    out
+}
+
+fn wrap_code_runs(
+    segments: &[(String, PaletteRole)],
+    max_width: i32,
+    metrics: &mut dyn TextMetrics,
+) -> Vec<WrappedLine> {
+    let max_width = max_width.max(1);
+    let font = FontStyle::Code;
+    let mut lines = Vec::new();
+    let mut runs: Vec<StyledText> = Vec::new();
+    let mut width = 0i32;
+    let mut wraps_from_prev = false;
+    let mut buf = [0u8; 4];
+    let flush =
+        |lines: &mut Vec<WrappedLine>, runs: &mut Vec<StyledText>, width: &mut i32, wraps: bool| {
+            lines.push(WrappedLine {
+                runs: std::mem::take(runs),
+                width: *width,
+                wraps_from_prev: wraps,
+            });
+            *width = 0;
+        };
+    for (text, role) in segments {
+        for ch in text.chars() {
+            let s = ch.encode_utf8(&mut buf);
+            let w = metrics.width(font, s).max(1);
+            if width > 0 && width + w > max_width {
+                flush(&mut lines, &mut runs, &mut width, wraps_from_prev);
+                wraps_from_prev = true;
+            }
+            if let Some(last) = runs.last_mut()
+                && last.role == *role
+                && last.font == font
+            {
+                last.text.push(ch);
+            } else {
+                runs.push(StyledText::new(ch.to_string(), font, *role));
+            }
+            width += w;
+        }
+    }
+    if !runs.is_empty() || lines.is_empty() {
+        flush(&mut lines, &mut runs, &mut width, wraps_from_prev);
+    }
+    lines
+}
+
 /// Layout preformatted lines (code/diff/tool output) without the outer panel.
+#[allow(clippy::too_many_arguments)]
 fn layout_preformatted_lines(
     out: &mut MessageLayout,
     next_block: &mut usize,
@@ -1071,6 +1475,7 @@ fn layout_preformatted_lines(
     start_y: i32,
     width: i32,
     text: &str,
+    language: &str,
     diff_mode: bool,
     max_lines: usize,
     base_role: PaletteRole,
@@ -1078,7 +1483,7 @@ fn layout_preformatted_lines(
 ) -> i32 {
     let width = width.max(1);
     let code_fm = metrics.font_metrics(FontStyle::Code);
-    let line_h = code_fm.height.max(1);
+    let line_h = line_height_for(metrics, FontStyle::Code);
     let (lines, more_logical) = take_display_lines(text, max_lines);
     if lines.is_empty() {
         return 0;
@@ -1090,6 +1495,7 @@ fn layout_preformatted_lines(
     let mut visual_budget = MAX_PREFORMATTED_VISUAL_LINES;
     let mut line_truncated = false;
     let mut visual_truncated = false;
+    let highlight_language = !diff_mode && !language.trim().is_empty();
     for logical in lines {
         if visual_budget == 0 {
             visual_truncated = true;
@@ -1105,12 +1511,23 @@ fn layout_preformatted_lines(
         if matches!(display, Cow::Owned(_)) {
             line_truncated = true;
         }
-        let mut wrapped = wrap_code_line(&display, width, FontStyle::Code, role, metrics);
+        let mut wrapped = if diff_mode {
+            wrap_code_line(&display, width, FontStyle::Code, role, metrics)
+        } else if highlight_language {
+            let segments = syntax_segments(&display, language, role, muted_role);
+            wrap_code_runs(&segments, width, metrics)
+        } else {
+            wrap_code_line(&display, width, FontStyle::Code, role, metrics)
+        };
         if wrapped.len() > visual_budget {
             wrapped.truncate(visual_budget);
             visual_truncated = true;
         }
-        let strip_pad = if width >= 16 { 4 } else { 0 };
+        let strip_pad = if diff_mode && width >= 16 && x >= 4 {
+            4
+        } else {
+            0
+        };
         for wline in wrapped {
             if let Some(bg) = bg {
                 let strip_x = x.saturating_sub(strip_pad);
@@ -1167,7 +1584,7 @@ fn layout_preformatted_lines(
     };
     if let Some(msg) = truncated_note {
         let small = metrics.font_metrics(FontStyle::SmallItalic);
-        let lh = small.height.max(1);
+        let lh = line_height_for(metrics, FontStyle::SmallItalic);
         let w = metrics.width(FontStyle::SmallItalic, &msg);
         out.lines.push(TextLine {
             x,
@@ -1203,35 +1620,56 @@ fn layout_code_block(
     code: &str,
 ) -> i32 {
     let width = width.max(1);
-    let header_h = 26;
-    let pad_x = if width >= 60 {
+    let header_h = if width >= 140 {
+        28
+    } else if width >= 48 {
+        22
+    } else {
+        18
+    };
+    let pad_x = if width >= 100 {
         10
-    } else if width >= 16 {
-        4
+    } else if width >= 32 {
+        6
     } else {
         0
     };
     let panel_idx = out.decor.len();
     out.decor.push(panel(
         Rect::new(x, y, width, header_h),
-        8,
+        CARD_RADIUS,
         Some(PaletteRole::CodeBg),
         Some(PaletteRole::CodeBorder),
     ));
+    if width >= 2 {
+        out.decor.push(panel(
+            Rect::new(x + 1, y + 1, width - 2, (header_h - 1).max(1)),
+            9.min(CARD_RADIUS),
+            Some(PaletteRole::CodeHeaderBg),
+            None,
+        ));
+        if header_h >= 12 && width >= 4 {
+            out.decor.push(Decor::Fill {
+                rect: Rect::new(x + 1, y + header_h - 8, width - 2, 8),
+                role: PaletteRole::CodeHeaderBg,
+            });
+        }
+    }
 
-    let label_font = FontStyle::SmallBold;
+    let label_font = FontStyle::Small;
     let fm = metrics.font_metrics(label_font);
     let lang_label = if language.trim().is_empty() {
         "code".to_string()
     } else {
-        language.trim().to_string()
+        cap_line_chars(language.trim(), 24).into_owned()
     };
-    let chip_w = chip_size("Copy", FontStyle::Small, metrics).0;
-    let show_chip = width >= chip_w.saturating_add(24);
+    let (button_w, button_h) = button_size("Copy", Some(Icon::Copy), metrics);
+    let edge_pad = if width >= 80 { 8 } else { 2 };
+    let show_chip = width >= button_w.saturating_add(edge_pad * 2 + 24);
     let label_max = if show_chip {
-        width.saturating_sub(16 + chip_w + 8).max(0)
+        (x + width - edge_pad - button_w - 8 - (x + pad_x)).max(0)
     } else {
-        width.saturating_sub(16).max(0)
+        width.saturating_sub(pad_x * 2).max(0)
     };
     let label = if label_max > 4 {
         ellipsize(&lang_label, label_font, label_max, metrics)
@@ -1242,25 +1680,30 @@ fn layout_code_block(
         add_spans_line(
             out,
             metrics,
-            x + 10.min(width.saturating_sub(1)),
+            x + pad_x.min(width.saturating_sub(1)),
             y + (header_h - fm.height).max(0) / 2,
             &[StyledText::new(label, label_font, PaletteRole::CodeMuted)],
             label_font,
         );
     }
     if show_chip {
-        add_chip(
+        let button_x = x + width - edge_pad - button_w;
+        let button_y = y + (header_h - button_h).max(0) / 2;
+        add_button_control(
             out,
             metrics,
-            x + width - chip_w - 8,
-            y + (header_h - (fm.height + 8)).max(0) / 2,
+            button_x,
+            button_y,
             "Copy",
+            Some(Icon::Copy),
             ControlKind::Copy {
                 text: Arc::from(code),
                 what: "code",
             },
             PaletteRole::ControlText,
+            PaletteRole::TextMuted,
             FontStyle::Small,
+            x + width,
         );
     }
     if width >= 2 {
@@ -1276,7 +1719,14 @@ fn layout_code_block(
     let diff_mode = language.eq_ignore_ascii_case("diff")
         || language.eq_ignore_ascii_case("patch")
         || looks_like_diff(code);
-    let code_y = y + header_h + 8;
+    let body_pad = if width >= 60 {
+        7
+    } else if width >= 24 {
+        4
+    } else {
+        0
+    };
+    let code_y = y + header_h + body_pad;
     let body_h = layout_preformatted_lines(
         out,
         next_block,
@@ -1285,15 +1735,16 @@ fn layout_code_block(
         code_y,
         width.saturating_sub(pad_x * 2).max(1),
         code,
+        language,
         diff_mode,
         MAX_CODE_DISPLAY_LINES,
         PaletteRole::CodeText,
         PaletteRole::CodeMuted,
     );
-    let final_h = code_y
+    let final_h = header_h
+        .saturating_add(body_pad)
         .saturating_add(body_h)
-        .saturating_add(10)
-        .saturating_sub(y);
+        .saturating_add(body_pad.max(6));
     if let Some(Decor::Panel { rect, .. }) = out.decor.get_mut(panel_idx) {
         rect.height = final_h;
     }
@@ -1358,22 +1809,16 @@ fn layout_user_message(
     let mut out = MessageLayout::default();
     let mut next_block = 0usize;
     let width = width.max(1);
-    let margin = if width >= 240 {
-        16
-    } else if width >= 24 {
-        4
-    } else {
-        0
-    };
+    let margin = margin_for(width);
     let max_bubble = width.saturating_sub(margin * 2).max(1);
-    let pad: i32 = if max_bubble >= 140 {
-        12
+    let (pad_x, pad_y): (i32, i32) = if max_bubble >= 80 {
+        (12, 10)
     } else if max_bubble >= 24 {
-        6
+        (4, 2)
     } else if max_bubble >= 8 {
-        1
+        (1, 1)
     } else {
-        0
+        (0, 0)
     };
     let body_font = FontStyle::Body;
     let images: Vec<DecodedImage> = files.iter().filter_map(decode_attachment_cached).collect();
@@ -1387,12 +1832,21 @@ fn layout_user_message(
         natural = natural.max(image.width.min(260));
     }
     natural = natural.min(max_bubble);
-    let copy_chip = chip_size("Copy", FontStyle::Small, metrics);
-    let edit_chip = chip_size("Edit", FontStyle::Small, metrics);
-    let header_label_w = metrics.width(FontStyle::SmallBold, "You");
+    let copy_button = button_size("Copy", Some(Icon::Copy), metrics);
+    let edit_button = button_size("Edit", Some(Icon::Edit), metrics);
+    let header_font = FontStyle::SmallBold;
+    let header_line_h = line_height_for(metrics, header_font);
+    let header_label_w = metrics.width(header_font, "You");
+    // Mock: compact right-weighted cards (~284px card width at the 940px
+    // transcript width) with a measured metadata header and a small body.
+    let min_content = if max_bubble >= 320 {
+        260
+    } else {
+        120.min(max_bubble)
+    };
     let desired = natural
-        .max(120.min(max_bubble))
-        .saturating_add(pad.saturating_mul(2));
+        .max(min_content)
+        .saturating_add(pad_x.saturating_mul(2));
     let bubble_w = desired.min(max_bubble).max(1);
     let bubble_x = if bubble_w >= width {
         0
@@ -1401,65 +1855,113 @@ fn layout_user_message(
             .max(margin)
             .min(width - bubble_w)
     };
-    let content_x = bubble_x + pad;
-    let content_w = bubble_w.saturating_sub(pad * 2).max(1);
-    let mut y = pad;
+    let content_x = bubble_x + pad_x;
+    let content_w = bubble_w.saturating_sub(pad_x * 2).max(1);
+    let bubble_idx = out.decor.len();
+    out.decor.push(panel(
+        Rect::new(bubble_x, 0, bubble_w.max(1), 1),
+        CARD_RADIUS,
+        Some(PaletteRole::UserBg),
+        Some(PaletteRole::UserBorder),
+    ));
 
-    // Header: "You" plus Copy / Edit controls, or stacked on narrower cards.
-    // On very narrow viewports the chips are skipped instead of overflowing.
-    let header_font = FontStyle::SmallBold;
-    let header_fm = metrics.font_metrics(header_font);
+    let mut y = pad_y;
+    let controls_w = copy_button
+        .0
+        .saturating_add(CONTROL_GAP)
+        .saturating_add(edit_button.0);
+    let inline_controls = content_w >= header_label_w.saturating_add(8).saturating_add(controls_w);
+    let stacked_controls = !inline_controls && content_w >= controls_w;
+    let row_h = if inline_controls {
+        header_line_h.max(copy_button.1)
+    } else {
+        header_line_h
+    };
+    let header_y = y + (row_h - header_line_h).max(0) / 2;
     add_spans_line(
         &mut out,
         metrics,
         content_x,
-        y,
-        &[StyledText::new("You", header_font, PaletteRole::AccentText)],
+        header_y,
+        &[StyledText::new(
+            "You",
+            header_font,
+            PaletteRole::AccentLabel,
+        )],
         header_font,
     );
-    let controls_w = copy_chip.0.saturating_add(6).saturating_add(edit_chip.0);
-    let inline_controls = content_w >= header_label_w.saturating_add(8).saturating_add(controls_w);
-    let stacked_controls = !inline_controls && content_w >= controls_w;
-    let show_controls = inline_controls || stacked_controls;
-    if show_controls {
-        let controls_y = if inline_controls {
-            y + (header_fm.height - copy_chip.1).max(0) / 2
-        } else {
-            y + header_fm.height + 4
-        };
-        let copy_x = if inline_controls {
-            content_x + content_w - controls_w
-        } else {
-            content_x
-        };
-        add_chip(
+    let max_right = bubble_x + bubble_w;
+    if inline_controls {
+        let controls_y = y + (row_h - copy_button.1).max(0) / 2;
+        let copy_x = content_x + content_w - controls_w;
+        add_button_control(
             &mut out,
             metrics,
             copy_x,
             controls_y,
             "Copy",
+            Some(Icon::Copy),
             ControlKind::Copy {
                 text: Arc::from(text),
                 what: "message",
             },
             PaletteRole::ControlText,
+            PaletteRole::TextMuted,
             FontStyle::Small,
+            max_right,
         );
-        add_chip(
+        add_button_control(
             &mut out,
             metrics,
-            copy_x + copy_chip.0 + 6,
+            copy_x + copy_button.0 + CONTROL_GAP,
             controls_y,
             "Edit",
+            Some(Icon::Edit),
             ControlKind::EditPrompt {
                 text: Arc::from(text),
             },
             PaletteRole::ControlText,
+            PaletteRole::TextMuted,
             FontStyle::Small,
+            max_right,
         );
-        y = controls_y + copy_chip.1 + 6;
+        y += row_h + 8;
+    } else if stacked_controls {
+        let controls_y = y + header_line_h + 3;
+        add_button_control(
+            &mut out,
+            metrics,
+            content_x,
+            controls_y,
+            "Copy",
+            Some(Icon::Copy),
+            ControlKind::Copy {
+                text: Arc::from(text),
+                what: "message",
+            },
+            PaletteRole::ControlText,
+            PaletteRole::TextMuted,
+            FontStyle::Small,
+            max_right,
+        );
+        add_button_control(
+            &mut out,
+            metrics,
+            content_x + copy_button.0 + CONTROL_GAP,
+            controls_y,
+            "Edit",
+            Some(Icon::Edit),
+            ControlKind::EditPrompt {
+                text: Arc::from(text),
+            },
+            PaletteRole::ControlText,
+            PaletteRole::TextMuted,
+            FontStyle::Small,
+            max_right,
+        );
+        y = controls_y + copy_button.1 + 8;
     } else {
-        y += header_fm.height.max(1) + 6;
+        y += row_h + 8;
     }
 
     // Cap display source BEFORE parsing (Copy still copies the full text).
@@ -1501,7 +2003,7 @@ fn layout_user_message(
     }
     if content_w > 8 {
         for image in &images {
-            if !blocks.is_empty() || y > pad {
+            if !blocks.is_empty() || y > pad_y {
                 y += 8;
             }
             y += layout_image_block(
@@ -1516,18 +2018,11 @@ fn layout_user_message(
             );
         }
     }
-    y += pad;
+    y += pad_y;
 
-    let bubble = Rect::new(bubble_x, 0, bubble_w.max(1), y.max(1));
-    out.decor.insert(
-        0,
-        panel(
-            bubble,
-            12,
-            Some(PaletteRole::UserBg),
-            Some(PaletteRole::UserBorder),
-        ),
-    );
+    if let Some(Decor::Panel { rect, .. }) = out.decor.get_mut(bubble_idx) {
+        rect.height = y.max(1);
+    }
     out.height = y.max(1);
     out
 }
@@ -1543,367 +2038,390 @@ fn layout_assistant_message(
     let mut out = MessageLayout::default();
     let mut next_block = 0usize;
     let width = width.max(1);
-    let margin = if width >= 240 {
-        16
-    } else if width >= 24 {
-        4
-    } else {
-        0
-    };
+    let margin = margin_for(width);
     let card_x = margin;
     let card_w = width.saturating_sub(margin * 2).max(1);
-    let pad = if card_w >= 300 {
-        14
-    } else if card_w >= 48 {
-        8
-    } else if card_w >= 16 {
-        2
-    } else {
-        0
-    };
-    let content_x = card_x + pad;
-    let content_w = card_w.saturating_sub(pad * 2).max(1);
-    let mut y = pad;
+    // Measure-fit padding: at the 940px mock card width this gives a 916px
+    // content box (12px horizontal padding, 14px vertical padding).
+    let pad = pad_for(card_w);
+    let pad_x = if card_w >= 360 { 12 } else { pad };
+    let content_x = card_x + pad_x;
+    let content_w = card_w.saturating_sub(pad_x * 2).max(1);
+    let max_right = card_x + card_w;
 
-    // Header line: assistant label, model/agent, and streaming/error status.
-    let header_font = FontStyle::SmallBold;
-    let header_fm = metrics.font_metrics(header_font);
-    let label = "Assistant";
-    let label_w = metrics.width(header_font, label);
-    let streaming = assistant.completed.is_none() && !assistant.has_error();
-    let status_text = if assistant.has_error() {
-        "failed"
-    } else if streaming {
-        "generating…"
-    } else {
-        ""
-    };
-    let status_role = if assistant.has_error() {
-        PaletteRole::ErrorText
-    } else {
-        PaletteRole::AccentText
-    };
-    let status_w = if status_text.is_empty() {
-        0
-    } else {
-        metrics.width(FontStyle::SmallBold, status_text)
-    };
+    let has_tools = assistant.parts.iter().any(|p| matches!(p, Part::Tool(_)));
+    let has_non_tool_content = assistant.parts.iter().any(|p| match p {
+        Part::Reasoning { text, .. } => !text.is_blank(),
+        Part::Text { text } => !text.is_blank(),
+        Part::Tool(_) => false,
+    });
+    let render_card = assistant.error().is_some()
+        || !assistant.changed().is_empty()
+        || has_non_tool_content
+        || !has_tools;
 
-    let model_label = {
-        let mut parts = Vec::new();
-        if let Some(model) = assistant.model.as_deref() {
-            let display = model.display();
-            if !display.is_empty() {
-                parts.push(display);
-            }
-        }
-        if let Some(agent) = assistant.agent.as_deref()
-            && !agent.is_empty()
-        {
-            parts.push(agent.to_string());
-        }
-        parts.join(" · ")
-    };
-    let mut header_runs = vec![StyledText::new(label, header_font, PaletteRole::AccentText)];
-    let available_subtitle = content_w.saturating_sub(label_w + status_w + 16);
-    if !model_label.is_empty() && available_subtitle > 12 {
-        let clipped = ellipsize(&model_label, FontStyle::Small, available_subtitle, metrics);
-        header_runs.push(StyledText::new(
-            "  ",
-            FontStyle::Small,
-            PaletteRole::TextMuted,
+    let mut card_end = 0i32;
+    if render_card {
+        let card_idx = out.decor.len();
+        out.decor.push(panel(
+            Rect::new(card_x, 0, card_w, 1),
+            CARD_RADIUS,
+            Some(PaletteRole::AssistantBg),
+            Some(PaletteRole::AssistantBorder),
         ));
-        header_runs.push(StyledText::new(
-            clipped,
-            FontStyle::Small,
-            PaletteRole::TextMuted,
-        ));
-    }
-    add_spans_line(&mut out, metrics, content_x, y, &header_runs, header_font);
-    if !status_text.is_empty() {
-        let sw = status_w.min(content_w);
+        let mut y = pad;
+
+        // Header: blue "Assistant" label left, subtle HH:MM metadata right.
+        let header_font = FontStyle::SmallBold;
+        let header_line_h = line_height_for(metrics, header_font);
+        // The mock's header glyphs sit one pixel lower inside the same line
+        // box so the label/timestamp align vertically with the card edge.
+        let header_y = y + 1;
         add_spans_line(
             &mut out,
             metrics,
-            content_x + content_w - sw,
-            y,
+            content_x,
+            header_y,
             &[StyledText::new(
-                status_text,
-                FontStyle::SmallBold,
-                status_role,
+                "Assistant",
+                header_font,
+                PaletteRole::AccentLabel,
             )],
-            FontStyle::SmallBold,
+            header_font,
         );
-    }
-    y += header_fm.height + 8;
-
-    let mut rendered_any = false;
-    let mut first_part = true;
-
-    for (part_idx, part) in assistant.parts.iter().enumerate() {
-        match part {
-            Part::Reasoning { text, .. } => {
-                if text.is_blank() {
-                    continue;
-                }
-                let key = format!("{}:r{}", assistant.id, part_idx);
-                if !first_part {
-                    y += 6;
-                }
-                let block = layout_reasoning_block(
+        let right_label = crate::timefmt::format_hhmm(assistant.created);
+        let small_line_h = line_height_for(metrics, FontStyle::Small);
+        if let Some(ts) = right_label {
+            let ts_w = metrics.width(FontStyle::Small, &ts);
+            if content_w > ts_w + 12 {
+                add_spans_line(
                     &mut out,
-                    &mut next_block,
                     metrics,
-                    content_x,
-                    y,
-                    content_w,
-                    &key,
-                    text,
-                    expanded.contains(&key),
+                    content_x + content_w - ts_w,
+                    header_y + (header_line_h - small_line_h).max(0) / 2,
+                    &[StyledText::new(
+                        ts,
+                        FontStyle::Small,
+                        PaletteRole::TextSubtle,
+                    )],
+                    FontStyle::Small,
                 );
-                if block > 0 {
-                    y += block;
-                    rendered_any = true;
-                    first_part = false;
-                }
             }
-            Part::Text { text } => {
-                let src = text.as_cow();
-                let display_source = cap_line_chars(&src, MAX_ASSISTANT_PARSE_CHARS);
-                let blocks = parse_markdown(&display_source);
-                if !blocks.is_empty() {
+        } else if assistant.completed.is_none() && !assistant.has_error() {
+            let status = "generating…";
+            let sw = metrics.width(FontStyle::Small, status);
+            if content_w > sw + 12 {
+                add_spans_line(
+                    &mut out,
+                    metrics,
+                    content_x + content_w - sw,
+                    header_y + (header_line_h - small_line_h).max(0) / 2,
+                    &[StyledText::new(
+                        status,
+                        FontStyle::Small,
+                        PaletteRole::TextSubtle,
+                    )],
+                    FontStyle::Small,
+                );
+            }
+        }
+        let header_gap = if card_w >= 360 { 15 } else { 10 };
+        y += header_line_h + header_gap;
+
+        let mut rendered_any = false;
+        let mut first_part = true;
+
+        for (part_idx, part) in assistant.parts.iter().enumerate() {
+            match part {
+                Part::Reasoning { text, .. } => {
+                    if text.is_blank() {
+                        continue;
+                    }
+                    let key = format!("{}:r{}", assistant.id, part_idx);
                     if !first_part {
                         y += 8;
                     }
-                    let h = layout_markdown_blocks(
+                    let block = layout_reasoning_block(
                         &mut out,
                         &mut next_block,
                         metrics,
-                        &blocks,
                         content_x,
                         y,
                         content_w,
-                        FontStyle::Body,
-                        PaletteRole::Text,
-                        PaletteRole::CodeText,
-                        PaletteRole::InlineCodeText,
+                        &key,
+                        text,
+                        expanded.contains(&key),
                     );
-                    if h > 0 {
-                        y += h;
+                    if block > 0 {
+                        y += block;
                         rendered_any = true;
                         first_part = false;
                     }
                 }
-            }
-            Part::Tool(tool) => {
-                let key = format!("{}:t{}", assistant.id, part_idx);
-                if !first_part {
-                    y += 8;
+                Part::Text { text } => {
+                    let src = text.as_cow();
+                    let display_source = cap_line_chars(&src, MAX_ASSISTANT_PARSE_CHARS);
+                    let blocks = parse_markdown(&display_source);
+                    if !blocks.is_empty() {
+                        if !first_part {
+                            y += 8;
+                        }
+                        let h = layout_markdown_blocks(
+                            &mut out,
+                            &mut next_block,
+                            metrics,
+                            &blocks,
+                            content_x,
+                            y,
+                            content_w,
+                            FontStyle::Body,
+                            PaletteRole::Text,
+                            PaletteRole::CodeText,
+                            PaletteRole::InlineCodeText,
+                        );
+                        if h > 0 {
+                            y += h;
+                            rendered_any = true;
+                            first_part = false;
+                        }
+                    }
                 }
-                let is_expanded = expanded.contains(&key);
-                // Collapsed cards only need the cheap header (name/title/status);
-                // avoid pretty-printing huge inputs, materializing outputs or
-                // decoding attachments until the card is actually expanded.
-                let (input, output, error, images) = if is_expanded {
-                    let input = pretty_json(&tool.payload.input())
-                        .filter(|s| s != "null" && !s.trim().is_empty());
-                    let output = tool
-                        .payload
-                        .output(&tool.status)
-                        .map(|cow| cow.into_owned())
-                        .filter(|s| !s.trim().is_empty());
-                    let error = tool
-                        .payload
-                        .summary()
-                        .error()
-                        .map(str::to_owned)
-                        .filter(|s| !s.trim().is_empty());
-                    let images: Vec<DecodedImage> = tool
-                        .files()
-                        .iter()
-                        .filter_map(decode_attachment_cached)
-                        .collect();
-                    (input, output, error, images)
-                } else {
-                    (None, None, None, Vec::new())
-                };
-                let title = tool.title();
-                let title_capped = cap_line_chars(&title, MAX_TOOL_TITLE_CHARS).into_owned();
-                let data = ToolCard {
-                    name: tool.name.as_str(),
-                    title: &title_capped,
-                    status: tool.status.clone(),
-                    input,
-                    output,
-                    error,
-                    images,
-                    key: key.clone(),
-                    expanded: is_expanded,
-                };
-                y += layout_tool_card(
-                    &mut out,
-                    &mut next_block,
-                    metrics,
-                    content_x,
-                    y,
-                    content_w,
-                    &data,
-                );
-                rendered_any = true;
-                first_part = false;
+                Part::Tool(_) => {}
             }
         }
-    }
 
-    if let Some(error) = assistant.error() {
-        if !first_part {
-            y += 8;
-        }
-        let key = format!("{}:err{:?}", assistant.id, error);
-        let mut msg = error.to_string();
-        if let Some(failure) = assistant.failure() {
-            let mut suffix = String::new();
-            if !failure.kind.is_empty() {
-                suffix.push_str(&format!(" [{}]", failure.kind));
+        if let Some(error) = assistant.error() {
+            if !first_part {
+                y += 8;
             }
-            if let Some(status) = failure.status {
-                suffix.push_str(&format!(" (HTTP {status})"));
-            }
-            msg.push_str(&suffix);
-            if let Some(body) = &failure.body {
-                let body = body.trim();
-                if !body.is_empty() {
-                    let clipped: String = body.chars().take(600).collect();
-                    msg.push_str("\n\n");
-                    msg.push_str(&clipped);
+            let mut msg = error.to_string();
+            if let Some(failure) = assistant.failure() {
+                let mut suffix = String::new();
+                if !failure.kind.is_empty() {
+                    suffix.push_str(&format!(" [{}]", failure.kind));
+                }
+                if let Some(status) = failure.status {
+                    suffix.push_str(&format!(" (HTTP {status})"));
+                }
+                msg.push_str(&suffix);
+                if let Some(body) = &failure.body {
+                    let body = body.trim();
+                    if !body.is_empty() {
+                        let clipped: String = body.chars().take(600).collect();
+                        msg.push_str("\n\n");
+                        msg.push_str(&clipped);
+                    }
                 }
             }
-        }
-        let panel_idx = out.decor.len();
-        out.decor.push(panel(
-            Rect::new(content_x, y, content_w, 40),
-            8,
-            Some(PaletteRole::ErrorBg),
-            Some(PaletteRole::ErrorBorder),
-        ));
-        let err_label_font = FontStyle::SmallBold;
-        let fm = metrics.font_metrics(err_label_font);
-        let chip_w = chip_size("Copy", FontStyle::Small, metrics).0;
-        let pad_err = if content_w >= 40 { 10 } else { 1 };
-        let inner_err = content_w.saturating_sub(pad_err * 2).max(1);
-        add_spans_line(
-            &mut out,
-            metrics,
-            content_x + pad_err,
-            y + 8,
-            &[StyledText::new(
-                "Response failed",
-                err_label_font,
-                PaletteRole::ErrorText,
-            )],
-            err_label_font,
-        );
-        if content_w >= chip_w + pad_err * 2 + 8 {
-            add_chip(
+            let panel_idx = out.decor.len();
+            out.decor.push(panel(
+                Rect::new(content_x, y, content_w, 1),
+                8,
+                Some(PaletteRole::ErrorBg),
+                Some(PaletteRole::ErrorBorder),
+            ));
+            let pad_err = if content_w >= 80 {
+                12
+            } else if content_w >= 24 {
+                4
+            } else {
+                0
+            };
+            let show_icon = content_w >= 80;
+            let icon_x = content_x + pad_err;
+            let icon_y = y + pad_err;
+            if show_icon {
+                push_icon(
+                    &mut out,
+                    Icon::AlertCircle,
+                    Rect::new(icon_x, icon_y + 1, ICON_MEDIUM, ICON_MEDIUM),
+                    PaletteRole::ErrorIcon,
+                    max_right,
+                );
+            }
+            let text_x = content_x + pad_err + if show_icon { ICON_MEDIUM + 8 } else { 0 };
+            let text_w = (content_x + content_w - pad_err - text_x).max(1);
+            let label_font = FontStyle::SmallBold;
+            let lfm = metrics.font_metrics(label_font);
+            let button = button_size("Copy", Some(Icon::Copy), metrics);
+            let show_copy = text_w >= button.0 + 64;
+            let label_max = if show_copy {
+                text_w.saturating_sub(button.0 + 10).max(4)
+            } else {
+                text_w.max(4)
+            };
+            let label = ellipsize("Response failed", label_font, label_max, metrics);
+            add_spans_line(
                 &mut out,
                 metrics,
-                content_x + content_w - chip_w - pad_err.min(8),
-                y + 6,
-                "Copy",
-                ControlKind::Copy {
-                    text: Arc::from(msg.as_str()),
-                    what: "error",
-                },
+                text_x,
+                y + (pad_err + (ICON_MEDIUM - lfm.height).max(0) / 2),
+                &[StyledText::new(label, label_font, PaletteRole::ErrorText)],
+                label_font,
+            );
+            if show_copy {
+                add_button_control(
+                    &mut out,
+                    metrics,
+                    content_x + content_w - pad_err - button.0,
+                    y + pad_err - 2,
+                    "Copy",
+                    Some(Icon::Copy),
+                    ControlKind::Copy {
+                        text: Arc::from(msg.as_str()),
+                        what: "error",
+                    },
+                    PaletteRole::ErrorText,
+                    PaletteRole::TextMuted,
+                    FontStyle::Small,
+                    max_right,
+                );
+            }
+            let body_y = y + pad_err + line_height_for(metrics, label_font) + 2;
+            let styled = vec![StyledText::new(
+                msg,
+                FontStyle::Body,
                 PaletteRole::ErrorText,
+            )];
+            let (h, _) = layout_wrapped_block(
+                &mut out,
+                &mut next_block,
+                metrics,
+                &styled,
+                text_x,
+                body_y,
+                text_w,
+                FontStyle::Body,
+                true,
+            );
+            let final_h = (body_y + h + pad_err)
+                .saturating_sub(y)
+                .max(ICON_MEDIUM + pad_err * 2);
+            if let Some(Decor::Panel { rect, .. }) = out.decor.get_mut(panel_idx) {
+                rect.height = final_h;
+            }
+            y += final_h;
+            rendered_any = true;
+            first_part = false;
+        }
+
+        if !assistant.changed().is_empty() {
+            if !first_part {
+                y += 8;
+            }
+            let changed = assistant.changed().join(", ");
+            let text = format!("Changed: {changed}");
+            let clipped = ellipsize(&text, FontStyle::Small, content_w, metrics);
+            let lh = add_spans_line(
+                &mut out,
+                metrics,
+                content_x,
+                y,
+                &[StyledText::new(
+                    clipped,
+                    FontStyle::Small,
+                    PaletteRole::TextMuted,
+                )],
                 FontStyle::Small,
             );
+            y += lh;
+            rendered_any = true;
         }
-        let start = y + 8 + fm.height + 4;
-        let styled = vec![StyledText::new(
-            msg,
-            FontStyle::Small,
-            PaletteRole::ErrorText,
-        )];
-        let (h, _) = layout_wrapped_block(
-            &mut out,
-            &mut next_block,
-            metrics,
-            &styled,
-            content_x + pad_err,
-            start,
-            inner_err,
-            FontStyle::Small,
-            true,
-        );
-        let final_h = (start + h + 10) - y;
-        if let Some(Decor::Panel { rect, .. }) = out.decor.get_mut(panel_idx) {
-            rect.height = final_h;
+
+        if !rendered_any {
+            let placeholder = if assistant.completed.is_none() && !assistant.has_error() {
+                "Waiting for response…"
+            } else {
+                "(empty message)"
+            };
+            let styled = vec![StyledText::new(
+                placeholder,
+                FontStyle::BodyItalic,
+                PaletteRole::TextMuted,
+            )];
+            let (h, _) = layout_wrapped_block(
+                &mut out,
+                &mut next_block,
+                metrics,
+                &styled,
+                content_x,
+                y,
+                content_w,
+                FontStyle::Body,
+                false,
+            );
+            y += h;
         }
-        y += final_h;
-        rendered_any = true;
-        let _ = key;
+
+        // The mock leaves ~15px visual space below the footer glyphs, which
+        // corresponds to an 11px line-box pad at the 16px small line height;
+        // the card total stays at the measured ~325px target height.
+        let bottom_pad = if card_w >= 360 { 11 } else { pad };
+        y += bottom_pad;
+        if let Some(Decor::Panel { rect, .. }) = out.decor.get_mut(card_idx) {
+            rect.height = y.max(1);
+        }
+        card_end = y;
     }
 
-    if !assistant.changed().is_empty() {
-        if !first_part {
+    // Tool calls render as standalone full-width white cards so they match the
+    // mock's separate tool row instead of being nested inside the assistant card.
+    let mut y = if render_card { card_end + 8 } else { 0 };
+    let mut tool_count = 0usize;
+    for (part_idx, part) in assistant.parts.iter().enumerate() {
+        let Part::Tool(tool) = part else { continue };
+        if tool_count > 0 {
             y += 8;
         }
-        let changed = assistant.changed().join(", ");
-        let text = format!("Changed: {changed}");
-        let clipped = ellipsize(&text, FontStyle::Small, content_w, metrics);
-        add_spans_line(
-            &mut out,
-            metrics,
-            content_x,
-            y,
-            &[StyledText::new(
-                clipped,
-                FontStyle::Small,
-                PaletteRole::TextMuted,
-            )],
-            FontStyle::Small,
-        );
-        y += metrics.font_metrics(FontStyle::Small).height;
-        rendered_any = true;
-    }
-
-    if !rendered_any {
-        let placeholder = if streaming {
-            "Waiting for response…"
+        let key = format!("{}:t{}", assistant.id, part_idx);
+        let is_expanded = expanded.contains(&key);
+        let (input, output, error, images) = if is_expanded {
+            let input =
+                pretty_json(&tool.payload.input()).filter(|s| s != "null" && !s.trim().is_empty());
+            let output = tool
+                .payload
+                .output(&tool.status)
+                .map(|cow| cow.into_owned())
+                .filter(|s| !s.trim().is_empty());
+            let error = tool
+                .payload
+                .summary()
+                .error()
+                .map(str::to_owned)
+                .filter(|s| !s.trim().is_empty());
+            let images: Vec<DecodedImage> = tool
+                .files()
+                .iter()
+                .filter_map(decode_attachment_cached)
+                .collect();
+            (input, output, error, images)
         } else {
-            "(empty message)"
+            (None, None, None, Vec::new())
         };
-        let styled = vec![StyledText::new(
-            placeholder,
-            FontStyle::BodyItalic,
-            PaletteRole::TextMuted,
-        )];
-        let (h, _) = layout_wrapped_block(
-            &mut out,
-            &mut next_block,
-            metrics,
-            &styled,
-            content_x,
-            y,
-            content_w,
-            FontStyle::Body,
-            false,
-        );
-        y += h;
+        let title = match tool.name.as_str() {
+            "read_file" => tool.payload.title("read"),
+            _ => tool.title(),
+        };
+        let title_capped = cap_line_chars(&title, MAX_TOOL_TITLE_CHARS).into_owned();
+        let data = ToolCard {
+            name: tool.name.as_str(),
+            title: &title_capped,
+            status: tool.status.clone(),
+            input,
+            output,
+            error,
+            images,
+            key,
+            expanded: is_expanded,
+        };
+        y += layout_tool_card(&mut out, &mut next_block, metrics, card_x, y, card_w, &data);
+        tool_count += 1;
     }
-
-    y += pad;
-    let card = Rect::new(card_x, 0, card_w.max(1), y.max(1));
-    out.decor.insert(
-        0,
-        panel(
-            card,
-            12,
-            Some(PaletteRole::AssistantBg),
-            Some(PaletteRole::AssistantBorder),
-        ),
-    );
-    out.height = y.max(1);
+    out.height = if tool_count > 0 {
+        y.max(1)
+    } else {
+        card_end.max(1)
+    };
     out
 }
 
@@ -1929,9 +2447,24 @@ fn layout_reasoning_block(
         return 0;
     }
     let width = width.max(1);
+    let pad = if width >= 120 {
+        12
+    } else if width >= 40 {
+        6
+    } else if width >= 12 {
+        2
+    } else {
+        0
+    };
     let header_font = FontStyle::SmallBold;
     let fm = metrics.font_metrics(header_font);
-    let header_h = fm.height + 12;
+    let header_h = if width >= 120 {
+        30
+    } else if width >= 40 {
+        26
+    } else {
+        fm.height + 6
+    };
     let panel_idx = out.decor.len();
     out.decor.push(panel(
         Rect::new(x, y, width, header_h),
@@ -1939,8 +2472,40 @@ fn layout_reasoning_block(
         Some(PaletteRole::ReasoningBg),
         Some(PaletteRole::ReasoningBorder),
     ));
-    let chevron = if expanded { "▾" } else { "▸" };
-    let chev_w = metrics.width(header_font, chevron) + 8;
+    let max_right = x + width;
+    let show_icons = width >= 90;
+    let mut text_x = x + pad;
+    if show_icons {
+        push_icon(
+            out,
+            if expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            Rect::new(
+                x + pad,
+                y + (header_h - ICON_CHEVRON).max(0) / 2,
+                ICON_CHEVRON,
+                ICON_CHEVRON,
+            ),
+            PaletteRole::TextMuted,
+            max_right,
+        );
+        push_icon(
+            out,
+            Icon::Reasoning,
+            Rect::new(
+                x + pad + ICON_CHEVRON + 6,
+                y + (header_h - ICON_REASONING).max(0) / 2,
+                ICON_REASONING,
+                ICON_REASONING,
+            ),
+            PaletteRole::TextMuted,
+            max_right,
+        );
+        text_x += ICON_CHEVRON + 6 + ICON_REASONING + 6;
+    }
     let summary = text
         .heading()
         .map(|cow| cap_line_chars(&cow, MAX_REASONING_SUMMARY_CHARS).into_owned())
@@ -1955,9 +2520,6 @@ fn layout_reasoning_block(
         })
         .unwrap_or_default();
     let summary = summary.replace(['\n', '\r'], " ");
-    // Never scan/decompress the entire reasoning body just to render its
-    // collapsed header: byte length is O(1) when settled; >4x the char cap
-    // guarantees more than N chars without decompression.
     let raw_len = text.len();
     let count_text = if raw_len <= MAX_REASONING_COUNTED_CHARS {
         format!("{} chars", text.as_cow().chars().count())
@@ -1976,44 +2538,51 @@ fn layout_reasoning_block(
         }
     };
     let count_w = metrics.width(FontStyle::Small, &count_text);
-    let max_summary = width
-        .saturating_sub(14 + chev_w + 8 + metrics.width(header_font, "Reasoning") + count_w + 12)
-        .max(0);
+    let show_count = width > count_w + 80;
+    let label_w = metrics.width(header_font, "Reasoning");
+    let available = (max_right - pad)
+        .saturating_sub(text_x)
+        .saturating_sub(if show_count { count_w + 12 } else { 0 });
+    let max_summary = available.saturating_sub(label_w + 8);
     let summary_clipped = if max_summary > 8 {
         ellipsize(&summary, FontStyle::Small, max_summary, metrics)
     } else {
         String::new()
     };
-    let mut runs = vec![
-        StyledText::new(chevron, header_font, PaletteRole::AccentText),
-        StyledText::new(" Reasoning", header_font, PaletteRole::AccentText),
-    ];
-    if !summary_clipped.is_empty() {
-        runs.push(StyledText::new(
-            "  ",
-            FontStyle::Small,
-            PaletteRole::ReasoningText,
-        ));
-        runs.push(StyledText::new(
-            summary_clipped,
-            FontStyle::Small,
-            PaletteRole::ReasoningText,
-        ));
-    }
-    add_spans_line(
-        out,
-        metrics,
-        x + 10.min(width.saturating_sub(1)),
-        y + 6,
-        &runs,
-        header_font,
-    );
-    if width > count_w + 30 {
+    if text_x < max_right {
+        let mut runs = vec![StyledText::new(
+            "Reasoning",
+            header_font,
+            PaletteRole::AccentLabel,
+        )];
+        if !summary_clipped.is_empty() {
+            runs.push(StyledText::new(
+                "  ",
+                FontStyle::Small,
+                PaletteRole::ReasoningText,
+            ));
+            runs.push(StyledText::new(
+                summary_clipped,
+                FontStyle::Small,
+                PaletteRole::ReasoningText,
+            ));
+        }
         add_spans_line(
             out,
             metrics,
-            x + width - count_w - 10,
-            y + 6,
+            text_x,
+            y + (header_h - fm.height).max(0) / 2,
+            &runs,
+            header_font,
+        );
+    }
+    if show_count {
+        let count_fm_h = metrics.font_metrics(FontStyle::Small).height;
+        add_spans_line(
+            out,
+            metrics,
+            x + width - pad - count_w,
+            y + (header_h - count_fm_h).max(0) / 2,
             &[StyledText::new(
                 count_text,
                 FontStyle::Small,
@@ -2031,8 +2600,8 @@ fn layout_reasoning_block(
 
     let mut final_h = header_h;
     if expanded {
-        let body_x = x + 12.min(width.saturating_sub(1));
-        let body_w = width.saturating_sub(24).max(1);
+        let body_x = x + pad;
+        let body_w = width.saturating_sub(pad * 2).max(1);
         let body_y = y + header_h + 4;
         let text_str = text.as_cow();
         let reasoning_source = cap_line_chars(&text_str, MAX_REASONING_PARSE_CHARS);
@@ -2050,7 +2619,7 @@ fn layout_reasoning_block(
             PaletteRole::CodeText,
             PaletteRole::InlineCodeText,
         );
-        final_h = (body_y + h + 10) - y;
+        final_h = (body_y + h + pad).saturating_sub(y);
     }
     if let Some(Decor::Panel { rect, .. }) = out.decor.get_mut(panel_idx) {
         rect.height = final_h;
@@ -2070,13 +2639,112 @@ struct ToolCard<'a> {
     expanded: bool,
 }
 
-fn status_roles(status: &ToolStatus) -> (PaletteRole, &'static str) {
-    match status {
-        ToolStatus::Pending => (PaletteRole::ToolRunning, "pending"),
-        ToolStatus::Running => (PaletteRole::ToolRunning, "running"),
-        ToolStatus::Completed => (PaletteRole::ToolOk, "done"),
-        ToolStatus::Error => (PaletteRole::ToolError, "error"),
+fn status_visual(
+    status: &ToolStatus,
+    has_error: bool,
+) -> (Icon, PaletteRole, PaletteRole, &'static str) {
+    if has_error || *status == ToolStatus::Error {
+        return (
+            Icon::AlertCircle,
+            PaletteRole::ErrorIcon,
+            PaletteRole::ErrorText,
+            "Error",
+        );
     }
+    match status {
+        ToolStatus::Pending => (
+            Icon::Clock,
+            PaletteRole::ToolRunning,
+            PaletteRole::ToolMuted,
+            "Pending",
+        ),
+        ToolStatus::Running => (
+            Icon::Clock,
+            PaletteRole::ToolRunning,
+            PaletteRole::AccentLabel,
+            "Running",
+        ),
+        ToolStatus::Completed => (
+            Icon::CheckCircle,
+            PaletteRole::Success,
+            PaletteRole::TextMuted,
+            "Done",
+        ),
+        ToolStatus::Error => (
+            Icon::AlertCircle,
+            PaletteRole::ErrorIcon,
+            PaletteRole::ErrorText,
+            "Error",
+        ),
+    }
+}
+
+fn layout_tool_preformatted_section(
+    out: &mut MessageLayout,
+    next_block: &mut usize,
+    metrics: &mut dyn TextMetrics,
+    x: i32,
+    y: i32,
+    width: i32,
+    text: &str,
+    language: &str,
+    max_lines: usize,
+    error_mode: bool,
+) -> i32 {
+    let pad = if width >= 120 {
+        10
+    } else if width >= 32 {
+        4
+    } else {
+        0
+    };
+    let panel_idx = out.decor.len();
+    let fill = if error_mode {
+        PaletteRole::ErrorBg
+    } else {
+        PaletteRole::CodeBg
+    };
+    let border = if error_mode {
+        PaletteRole::ErrorBorder
+    } else {
+        PaletteRole::CodeBorder
+    };
+    out.decor.push(panel(
+        Rect::new(x, y, width.max(1), 1),
+        8,
+        Some(fill),
+        Some(border),
+    ));
+    let diff_mode = !error_mode && looks_like_diff(text);
+    let base_role = if error_mode {
+        PaletteRole::ErrorText
+    } else {
+        PaletteRole::CodeText
+    };
+    let muted_role = if error_mode {
+        PaletteRole::ErrorMuted
+    } else {
+        PaletteRole::CodeMuted
+    };
+    let h = layout_preformatted_lines(
+        out,
+        next_block,
+        metrics,
+        x + pad,
+        y + pad,
+        width.saturating_sub(pad * 2).max(1),
+        text,
+        language,
+        diff_mode,
+        max_lines,
+        base_role,
+        muted_role,
+    );
+    let final_h = h.saturating_add(pad * 2).max(1);
+    if let Some(Decor::Panel { rect, .. }) = out.decor.get_mut(panel_idx) {
+        rect.height = final_h;
+    }
+    final_h
 }
 
 fn layout_tool_card(
@@ -2089,9 +2757,33 @@ fn layout_tool_card(
     data: &ToolCard<'_>,
 ) -> i32 {
     let width = width.max(1);
-    let header_h = 34;
-    let (status_role, status_label) = status_roles(&data.status);
+    let header_font = FontStyle::CodeBold;
+    let header_line_h = line_height_for(metrics, header_font);
+    let small_line_h = line_height_for(metrics, FontStyle::Small);
+    let header_h = if width >= 160 {
+        40
+    } else if width >= 64 {
+        30
+    } else if width >= 24 {
+        22
+    } else {
+        16
+    }
+    .max(header_line_h)
+    .max(small_line_h);
+    let pad_x = if width >= 160 {
+        12
+    } else if width >= 64 {
+        8
+    } else if width >= 20 {
+        3
+    } else {
+        0
+    };
+    let max_right = x + width;
     let is_error = data.status == ToolStatus::Error || data.error.is_some();
+    let (status_icon, status_icon_role, status_text_role, status_label) =
+        status_visual(&data.status, is_error);
     let border = if is_error {
         PaletteRole::ErrorBorder
     } else {
@@ -2100,92 +2792,173 @@ fn layout_tool_card(
     let panel_idx = out.decor.len();
     out.decor.push(panel(
         Rect::new(x, y, width, header_h),
-        8,
+        CARD_RADIUS,
         Some(PaletteRole::ToolBg),
         Some(border),
     ));
-    if width >= 20 {
-        out.decor.push(Decor::Dot {
-            rect: Rect::new(x + 12, y + (header_h - 8) / 2, 8, 8),
-            role: status_role,
-        });
+
+    let show_chevron = width >= 48;
+    let show_tool_icon = width >= 72;
+    // Left content sits 10px inside the card (matching the mock's chevron
+    // start); right-side status keeps the card's 12px padding.
+    let left_pad = if width >= 160 { 10 } else { pad_x };
+    let mut left = x + left_pad;
+    if show_chevron {
+        let chev = if data.expanded {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+        push_icon(
+            out,
+            chev,
+            Rect::new(
+                left,
+                y + (header_h - ICON_TOOL_CHEVRON).max(0) / 2,
+                ICON_TOOL_CHEVRON,
+                ICON_TOOL_CHEVRON,
+            ),
+            PaletteRole::TextMuted,
+            max_right,
+        );
+        left += ICON_TOOL_CHEVRON + 5;
+    }
+    if show_tool_icon {
+        let tool_size = if width >= 160 {
+            ICON_TOOL
+        } else {
+            ICON_SMALL
+        };
+        push_icon(
+            out,
+            Icon::Tool,
+            Rect::new(
+                left,
+                y + (header_h - tool_size).max(0) / 2,
+                tool_size,
+                tool_size,
+            ),
+            PaletteRole::TextMuted,
+            max_right,
+        );
+        left += tool_size + 5;
     }
 
-    let header_font = FontStyle::Code;
-    let hfm = metrics.font_metrics(header_font);
-    let chev = if data.expanded { "▾" } else { "▸" };
-    let chev_w = metrics.width(header_font, chev);
-    let status_w = metrics.width(FontStyle::Small, status_label);
-    let name = data.name.trim();
-    let left_x = if width >= 20 {
-        x + 28
+    // Right-aligned status icon + capitalized label ("Done" stays muted; the
+    // secondary subtle role is reserved for timestamps/tool targets).
+    let status_text_w = metrics.width(FontStyle::Small, status_label);
+    let status_w = if width >= 120 {
+        ICON_STATUS + 5 + status_text_w
     } else {
-        x + 2.min(width.saturating_sub(1))
+        status_text_w
     };
-    let trailing_w = status_w.saturating_add(chev_w).saturating_add(16);
-    let name_budget = width
-        .saturating_sub(left_x.saturating_sub(x) + trailing_w + 12)
-        .clamp(0, 110);
-    let name_display = if name_budget > 4 {
-        ellipsize(name, FontStyle::SmallBold, name_budget, metrics)
+    let show_status = width >= 120 && left + status_w + pad_x + 24 < x + width;
+    let status_x = if show_status {
+        x + width - pad_x - status_w
     } else {
-        String::new()
+        x + width - pad_x
     };
-    let name_w = metrics.width(FontStyle::SmallBold, &name_display);
-    let title_max = width
-        .saturating_sub(left_x.saturating_sub(x) + name_w + 12 + trailing_w + 8)
-        .max(0);
-    let title_capped = cap_line_chars(data.title, MAX_TOOL_TITLE_CHARS);
-    let title_display = if title_max > 4 {
-        ellipsize(title_capped.trim(), FontStyle::Small, title_max, metrics)
-    } else {
-        String::new()
-    };
-    let mut runs = Vec::new();
-    if !name_display.is_empty() {
-        runs.push(StyledText::new(
-            name_display,
-            FontStyle::SmallBold,
-            PaletteRole::AccentText,
-        ));
-    }
-    if !title_display.is_empty() {
-        if !runs.is_empty() {
-            runs.push(StyledText::new(
-                "  ",
+    if show_status {
+        let icon_y = y + (header_h - ICON_STATUS).max(0) / 2;
+        push_icon(
+            out,
+            status_icon,
+            Rect::new(status_x, icon_y, ICON_STATUS, ICON_STATUS),
+            status_icon_role,
+            max_right,
+        );
+        add_spans_line(
+            out,
+            metrics,
+            status_x + ICON_STATUS + 5,
+            y + (header_h - small_line_h).max(0) / 2,
+            &[StyledText::new(
+                status_label,
                 FontStyle::Small,
+                status_text_role,
+            )],
+            FontStyle::Small,
+        );
+    } else if width >= 64 {
+        // Compact fallback: just the status icon if it fits.
+        push_icon(
+            out,
+            status_icon,
+            Rect::new(
+                status_x - ICON_STATUS,
+                y + (header_h - ICON_STATUS).max(0) / 2,
+                ICON_STATUS,
+                ICON_STATUS,
+            ),
+            status_icon_role,
+            max_right,
+        );
+    }
+
+    let right_limit = if show_status {
+        status_x - 10
+    } else if width >= 64 {
+        status_x - ICON_STATUS - 6
+    } else {
+        status_x
+    };
+    let available = right_limit.saturating_sub(left).max(0);
+    if available > 8 {
+        let name = data.name.trim();
+        let name_budget = available.min(if width >= 360 { 220 } else { 140 });
+        let name_display = if name_budget > 4 {
+            ellipsize(name, header_font, name_budget, metrics)
+        } else {
+            String::new()
+        };
+        let name_w = metrics.width(header_font, &name_display);
+        let target_font = FontStyle::Meta;
+        let base_space = metrics.width(target_font, " ").max(1);
+        // Add ~5px of breathing room between the bold tool name and target.
+        let desired_gap = base_space + 5;
+        let spacer_count = ((desired_gap + base_space / 2) / base_space).max(1) as usize;
+        let spacer = " ".repeat(spacer_count);
+        let gap_width = metrics.width(target_font, &spacer);
+        let target_available = available.saturating_sub(name_w + gap_width);
+        let title_capped = cap_line_chars(data.title, MAX_TOOL_TITLE_CHARS);
+        let target = title_capped.trim();
+        let target_display = if target_available > 8 && !target.is_empty() && target != name {
+            ellipsize(target, target_font, target_available, metrics)
+        } else {
+            String::new()
+        };
+        let mut runs = Vec::new();
+        if !name_display.is_empty() {
+            runs.push(StyledText::new(
+                name_display,
+                header_font,
                 PaletteRole::ToolText,
             ));
         }
-        runs.push(StyledText::new(
-            title_display,
-            FontStyle::Small,
-            PaletteRole::ToolText,
-        ));
-    }
-    if !runs.is_empty() {
-        add_spans_line(
-            out,
-            metrics,
-            left_x,
-            y + (header_h - hfm.height).max(0) / 2,
-            &runs,
-            header_font,
-        );
-    }
-    let right_w = status_w.saturating_add(chev_w).saturating_add(4);
-    if width > right_w + 8 {
-        add_spans_line(
-            out,
-            metrics,
-            x + width - right_w - 8,
-            y + (header_h - hfm.height).max(0) / 2,
-            &[
-                StyledText::new(status_label, FontStyle::Small, status_role),
-                StyledText::new(format!(" {chev}"), header_font, PaletteRole::ToolMuted),
-            ],
-            header_font,
-        );
+        if !target_display.is_empty() {
+            if !runs.is_empty() {
+                runs.push(StyledText::new(
+                    spacer,
+                    target_font,
+                    PaletteRole::TextSubtle,
+                ));
+            }
+            runs.push(StyledText::new(
+                target_display,
+                target_font,
+                PaletteRole::TextSubtle,
+            ));
+        }
+        if !runs.is_empty() {
+            add_spans_line(
+                out,
+                metrics,
+                left,
+                y + (header_h - header_line_h).max(0) / 2,
+                &runs,
+                header_font,
+            );
+        }
     }
     out.controls.push(Control {
         rect: Rect::new(x, y, width, header_h),
@@ -2196,137 +2969,94 @@ fn layout_tool_card(
 
     let mut final_h = header_h;
     if data.expanded {
-        let mut cy = y + header_h + 4;
-        let inner_x = x + 12.min(width.saturating_sub(1));
-        let inner_w = width.saturating_sub(24).max(1);
+        if width >= 2 {
+            out.decor.push(Decor::Line {
+                x1: x + 1,
+                y1: y + header_h,
+                x2: x + width - 1,
+                y2: y + header_h,
+                role: PaletteRole::Border,
+            });
+        }
+        let mut cy = y + header_h + 12;
+        let inner_x = x + pad_x;
+        let inner_w = width.saturating_sub(pad_x * 2).max(1);
         let mut any_body = false;
 
-        if let Some(input) = data.input.as_deref() {
-            let label_font = FontStyle::SmallBold;
-            let lfm = metrics.font_metrics(label_font);
-            let chip_w = chip_size("Copy", FontStyle::Small, metrics).0;
-            add_spans_line(
-                out,
-                metrics,
-                inner_x,
-                cy,
-                &[StyledText::new("Input", label_font, PaletteRole::ToolMuted)],
-                label_font,
-            );
-            if inner_w >= chip_w + 8 {
-                add_chip(
-                    out,
-                    metrics,
-                    inner_x + inner_w - chip_w,
-                    cy - 2,
-                    "Copy",
-                    ControlKind::Copy {
-                        text: Arc::from(input),
-                        what: "input",
-                    },
-                    PaletteRole::ControlText,
-                    FontStyle::Small,
-                );
-            }
-            cy += lfm.height + 4;
-            let h = layout_preformatted_lines(
-                out,
-                next_block,
-                metrics,
-                inner_x,
-                cy,
-                inner_w,
-                input,
-                looks_like_diff(input),
-                80,
-                PaletteRole::CodeText,
-                PaletteRole::CodeMuted,
-            );
-            cy += h + 8;
-            any_body = true;
-        }
-
-        if let Some(error) = data.error.as_deref() {
-            let label_font = FontStyle::SmallBold;
-            let lfm = metrics.font_metrics(label_font);
-            add_spans_line(
-                out,
-                metrics,
-                inner_x,
-                cy,
-                &[StyledText::new("Error", label_font, PaletteRole::ErrorText)],
-                label_font,
-            );
-            cy += lfm.height + 4;
-            let h = layout_preformatted_lines(
-                out,
-                next_block,
-                metrics,
-                inner_x,
-                cy,
-                inner_w,
-                error,
+        let copy_button = button_size("Copy", Some(Icon::Copy), metrics);
+        for (label, text, language, error_mode, max_lines, what) in [
+            (
+                "Input",
+                data.input.as_deref(),
+                "json",
                 false,
-                80,
-                PaletteRole::ErrorText,
-                PaletteRole::ErrorMuted,
-            );
-            cy += h + 8;
-            any_body = true;
-        }
-
-        if let Some(output) = data.output.as_deref() {
+                80usize,
+                "input",
+            ),
+            ("Error", data.error.as_deref(), "", true, 80usize, "error"),
+            (
+                "Output",
+                data.output.as_deref(),
+                "",
+                false,
+                MAX_TOOL_DISPLAY_LINES,
+                "output",
+            ),
+        ] {
+            let Some(text) = text else { continue };
+            if any_body {
+                cy += 10;
+            }
             let label_font = FontStyle::SmallBold;
             let lfm = metrics.font_metrics(label_font);
-            let chip_w = chip_size("Copy", FontStyle::Small, metrics).0;
+            let label_line_h = line_height_for(metrics, label_font);
+            let row_h = label_line_h.max(copy_button.1);
+            let label_role = if error_mode {
+                PaletteRole::ErrorText
+            } else {
+                PaletteRole::ToolMuted
+            };
+            let label_w = metrics.width(label_font, label);
+            let show_copy = inner_w >= label_w + copy_button.0 + 16;
             add_spans_line(
                 out,
                 metrics,
                 inner_x,
-                cy,
-                &[StyledText::new(
-                    "Output",
-                    label_font,
-                    PaletteRole::ToolMuted,
-                )],
+                cy + (row_h - label_line_h).max(0) / 2,
+                &[StyledText::new(label, label_font, label_role)],
                 label_font,
             );
-            if inner_w >= chip_w + 8 {
-                add_chip(
+            if show_copy {
+                add_button_control(
                     out,
                     metrics,
-                    inner_x + inner_w - chip_w,
-                    cy - 2,
+                    inner_x + inner_w - copy_button.0,
+                    cy + (row_h - copy_button.1).max(0) / 2,
                     "Copy",
+                    Some(Icon::Copy),
                     ControlKind::Copy {
-                        text: Arc::from(output),
-                        what: "output",
+                        text: Arc::from(text),
+                        what,
                     },
                     PaletteRole::ControlText,
+                    PaletteRole::TextMuted,
                     FontStyle::Small,
+                    max_right,
                 );
             }
-            cy += lfm.height + 4;
-            let h = layout_preformatted_lines(
-                out,
-                next_block,
-                metrics,
-                inner_x,
-                cy,
-                inner_w,
-                output,
-                looks_like_diff(output),
-                MAX_TOOL_DISPLAY_LINES,
-                PaletteRole::CodeText,
-                PaletteRole::CodeMuted,
+            cy += row_h + 6;
+            let h = layout_tool_preformatted_section(
+                out, next_block, metrics, inner_x, cy, inner_w, text, language, max_lines,
+                error_mode,
             );
-            cy += h + 8;
+            cy += h + 4;
+            let _ = lfm;
             any_body = true;
         }
 
         for image in &data.images {
             if any_body {
-                cy += 8;
+                cy += 10;
             }
             cy += layout_image_block(
                 out,
@@ -2359,9 +3089,9 @@ fn layout_tool_card(
                 )],
                 FontStyle::SmallItalic,
             );
-            cy += lh + 8;
+            cy += lh;
         }
-        final_h = (cy + 2).max(header_h) - y;
+        final_h = (cy + 12).saturating_sub(y).max(header_h);
     }
 
     if let Some(Decor::Panel { rect, .. }) = out.decor.get_mut(panel_idx) {
@@ -2382,13 +3112,7 @@ fn layout_note_message(
     let mut out = MessageLayout::default();
     let mut next_block = 0usize;
     let width = width.max(1);
-    let margin = if width >= 240 {
-        16
-    } else if width >= 24 {
-        4
-    } else {
-        0
-    };
+    let margin = margin_for(width);
     let x = margin;
     let card_w = width.saturating_sub(margin * 2).max(1);
     let key = format!("{id}:note");
@@ -2540,91 +3264,83 @@ fn layout_notice_message(
     metrics: &mut dyn TextMetrics,
 ) -> MessageLayout {
     let mut out = MessageLayout::default();
-    let Some((label, body, is_error)) = notice_text(notice) else {
+    let Some((_label, body, is_error)) = notice_text(notice) else {
         return out;
     };
-    let next_block = 0usize;
     let width = width.max(1);
-    let margin = if width >= 240 {
-        16
-    } else if width >= 24 {
-        4
-    } else {
-        0
-    };
+    let margin = margin_for(width);
     let x = margin;
     let w = width.saturating_sub(margin * 2).max(1);
-    let pad = if w >= 80 {
-        10
-    } else if w >= 16 {
-        3
+    let (pad_x, pad_y): (i32, i32) = if w >= 80 {
+        (10, 10)
+    } else if w >= 24 {
+        (4, 2)
+    } else if w >= 8 {
+        (1, 1)
     } else {
-        1
+        (0, 0)
     };
-    let (bg, border, text_role, label_role) = if is_error {
+    let (bg, border, text_role, icon, icon_role) = if is_error {
         (
             PaletteRole::ErrorBg,
             PaletteRole::ErrorBorder,
             PaletteRole::ErrorText,
-            PaletteRole::ErrorText,
+            Icon::AlertCircle,
+            PaletteRole::ErrorIcon,
         )
     } else {
         (
             PaletteRole::NoticeBg,
             PaletteRole::NoticeBorder,
             PaletteRole::NoticeText,
-            PaletteRole::NoticeAccent,
+            Icon::CheckCircle,
+            PaletteRole::Success,
         )
     };
     let panel_idx = out.decor.len();
-    out.decor
-        .push(panel(Rect::new(x, 0, w, 34), 8, Some(bg), Some(border)));
-    if w >= 4 {
-        out.decor.push(Decor::Fill {
-            rect: Rect::new(x + 1, 10, 3, 18),
-            role: label_role,
-        });
-    }
-    let label_font = FontStyle::SmallBold;
-    let lfm = metrics.font_metrics(label_font);
-    let label_x = x + 14.min(w.saturating_sub(1));
-    add_spans_line(
-        &mut out,
-        metrics,
-        label_x,
-        pad,
-        &[StyledText::new(label, label_font, label_role)],
-        label_font,
-    );
-    let body_y = pad + lfm.height + 4;
-    let inner_w = w.saturating_sub(pad * 2 + 4).max(1);
+    out.decor.push(panel(
+        Rect::new(x, 0, w, 1),
+        CARD_RADIUS,
+        Some(bg),
+        Some(border),
+    ));
+    let show_icon = w >= 56;
+    let icon_size = ICON_MEDIUM;
+    let text_x = x + pad_x + if show_icon { icon_size + 5 } else { 0 };
+    let text_w = (x + w - pad_x - text_x).max(1);
     let body = cap_chars(&body, MAX_BLOCK_CHARS);
-    let wrapped = wrap_styled(
-        &[StyledText::new(body, FontStyle::Small, text_role)],
-        inner_w,
-        metrics,
-    );
-    let block = next_block;
-    let (h, _) = push_wrapped_lines(
+    let body_font = FontStyle::Body;
+    let styled = vec![StyledText::new(body, body_font, text_role)];
+    let mut next_block = 0usize;
+    let (h, _) = layout_wrapped_block(
         &mut out,
+        &mut next_block,
         metrics,
-        wrapped,
-        x + pad + 2.min(w.saturating_sub(1)),
-        body_y,
-        FontStyle::Small,
-        Some(block),
+        &styled,
+        text_x,
+        pad_y,
+        text_w,
+        body_font,
+        true,
     );
-    let final_h = body_y + h + pad;
+    let first_line_h = line_height_for(metrics, body_font);
+    if show_icon {
+        let icon_y = pad_y + (first_line_h.saturating_sub(icon_size)).max(0) / 2;
+        push_icon(
+            &mut out,
+            icon,
+            Rect::new(x + pad_x, icon_y, icon_size, icon_size),
+            icon_role,
+            x + w,
+        );
+    }
+    let final_h = (pad_y * 2 + h)
+        .max(if show_icon { pad_y * 2 + icon_size } else { 0 })
+        .max(1);
     if let Some(Decor::Panel { rect, .. }) = out.decor.get_mut(panel_idx) {
         rect.height = final_h;
     }
-    if w >= 4
-        && let Some(Decor::Fill { rect, .. }) = out.decor.get_mut(1)
-    {
-        rect.height = (final_h - 20).max(4);
-        rect.height = rect.height.min(final_h.saturating_sub(rect.y).max(0));
-    }
-    out.height = final_h.max(1);
+    out.height = final_h;
     out
 }
 
@@ -2636,37 +3352,44 @@ fn layout_compaction_message(
     let mut out = MessageLayout::default();
     let mut next_block = 0usize;
     let width = width.max(1);
-    let margin = if width >= 240 {
-        16
-    } else if width >= 24 {
-        4
-    } else {
-        0
-    };
+    let margin = margin_for(width);
     let x = margin;
     let w = width.saturating_sub(margin * 2).max(1);
-    let pad = if w >= 100 {
+    let pad = if w >= 80 {
         12
     } else if w >= 24 {
         4
-    } else {
+    } else if w >= 8 {
         1
+    } else {
+        0
+    };
+    let is_error = compaction.status == CompactionStatus::Failed;
+    let (fill, border, title_role, icon, icon_role) = if is_error {
+        (
+            PaletteRole::ErrorBg,
+            PaletteRole::ErrorBorder,
+            PaletteRole::ErrorText,
+            Icon::AlertCircle,
+            PaletteRole::ErrorIcon,
+        )
+    } else {
+        (
+            PaletteRole::CompactionBg,
+            PaletteRole::CompactionBorder,
+            PaletteRole::CompactionText,
+            Icon::InfoCircle,
+            PaletteRole::Accent,
+        )
     };
     let panel_idx = out.decor.len();
     out.decor.push(panel(
-        Rect::new(x, 0, w, 40),
-        10,
-        Some(PaletteRole::CompactionBg),
-        Some(PaletteRole::CompactionBorder),
+        Rect::new(x, 0, w, 1),
+        CARD_RADIUS,
+        Some(fill),
+        Some(border),
     ));
-    let accent_idx = out.decor.len();
-    if w >= 4 {
-        out.decor.push(Decor::Fill {
-            rect: Rect::new(x + 1, 12, 3, 16),
-            role: PaletteRole::CompactionAccent,
-        });
-    }
-    let (title, is_error) = match compaction.status {
+    let (title, _) = match compaction.status {
         CompactionStatus::Running => ("Compacting context…", false),
         CompactionStatus::Completed => {
             if compaction.native {
@@ -2677,13 +3400,13 @@ fn layout_compaction_message(
         }
         CompactionStatus::Failed => ("Compaction failed", true),
     };
-    let title_role = if is_error {
-        PaletteRole::ErrorText
-    } else {
-        PaletteRole::CompactionText
-    };
+    let show_icon = w >= 56;
+    let icon_size = ICON_MEDIUM;
+    let text_x = x + pad + if show_icon { icon_size + 10 } else { 0 };
+    let text_w = (x + w - pad - text_x).max(1);
     let title_font = FontStyle::SmallBold;
-    let tfm = metrics.font_metrics(title_font);
+    let title_fm = metrics.font_metrics(title_font);
+    let title_line_h = line_height_for(metrics, title_font);
     let scope = if compaction.manual {
         "manual"
     } else {
@@ -2691,27 +3414,28 @@ fn layout_compaction_message(
     };
     let meta = format!("{scope} · {}", compaction.id);
     let meta_w = metrics.width(FontStyle::Small, &meta);
-    let show_meta = w > meta_w + 60;
+    let show_meta = text_w > meta_w + 80;
     let title_max = if show_meta {
-        w.saturating_sub(pad * 2 + 8 + meta_w + 10).max(4)
+        text_w.saturating_sub(meta_w + 12).max(4)
     } else {
-        w.saturating_sub(pad * 2 + 8).max(4)
+        text_w
     };
     let title_text = ellipsize(title, title_font, title_max, metrics);
     add_spans_line(
         &mut out,
         metrics,
-        x + (pad + 4).min(w.saturating_sub(1)),
+        text_x,
         pad,
         &[StyledText::new(title_text, title_font, title_role)],
         title_font,
     );
     if show_meta {
+        let meta_fm_h = metrics.font_metrics(FontStyle::Small).height;
         add_spans_line(
             &mut out,
             metrics,
             x + w - pad - meta_w,
-            pad,
+            pad + (title_fm.height - meta_fm_h).max(0),
             &[StyledText::new(
                 meta,
                 FontStyle::Small,
@@ -2720,35 +3444,43 @@ fn layout_compaction_message(
             FontStyle::Small,
         );
     }
-    let mut y = pad + tfm.height + 6;
-    let inner_x = x + (pad + 4).min(w.saturating_sub(1));
-    let inner_w = w.saturating_sub(pad * 2 + 8).max(1);
+    if show_icon {
+        let icon_y = pad + (title_line_h.saturating_sub(icon_size)).max(0) / 2;
+        push_icon(
+            &mut out,
+            icon,
+            Rect::new(x + pad, icon_y, icon_size, icon_size),
+            icon_role,
+            x + w,
+        );
+    }
+    let mut y = pad + title_line_h;
     let mut rendered = false;
     if is_error {
         if let Some((_kind, message)) = &compaction.error {
+            y += 4;
             let capped_msg = cap_chars(message, MAX_BLOCK_CHARS);
-            let wrapped = wrap_styled(
-                &[StyledText::new(
-                    capped_msg,
-                    FontStyle::Small,
-                    PaletteRole::ErrorText,
-                )],
-                inner_w,
-                metrics,
-            );
-            let (h, _) = push_wrapped_lines(
+            let styled = vec![StyledText::new(
+                capped_msg,
+                FontStyle::Body,
+                PaletteRole::ErrorText,
+            )];
+            let (h, _) = layout_wrapped_block(
                 &mut out,
+                &mut next_block,
                 metrics,
-                wrapped,
-                inner_x,
+                &styled,
+                text_x,
                 y,
-                FontStyle::Small,
-                Some(next_block),
+                text_w,
+                FontStyle::Body,
+                true,
             );
             y += h;
             rendered = true;
         }
     } else if !compaction.summary.trim().is_empty() {
+        y += 8;
         let summary_source = cap_line_chars(compaction.summary.trim(), MAX_COMPACTION_PARSE_CHARS);
         let blocks = parse_markdown(&summary_source);
         let h = layout_markdown_blocks(
@@ -2756,9 +3488,9 @@ fn layout_compaction_message(
             &mut next_block,
             metrics,
             &blocks,
-            inner_x,
+            text_x,
             y,
-            inner_w,
+            text_w,
             FontStyle::Small,
             PaletteRole::CompactionText,
             PaletteRole::CodeText,
@@ -2768,6 +3500,7 @@ fn layout_compaction_message(
         rendered = true;
     }
     if !rendered {
+        y += 4;
         let msg = match compaction.status {
             CompactionStatus::Running => "Summarizing the conversation…",
             CompactionStatus::Failed => "No error details were provided.",
@@ -2776,7 +3509,7 @@ fn layout_compaction_message(
         let lh = add_spans_line(
             &mut out,
             metrics,
-            inner_x,
+            text_x,
             y,
             &[StyledText::new(
                 msg,
@@ -2788,15 +3521,13 @@ fn layout_compaction_message(
         y += lh;
     }
     y += pad;
+    let final_h = y
+        .max(if show_icon { pad * 2 + icon_size } else { 0 })
+        .max(1);
     if let Some(Decor::Panel { rect, .. }) = out.decor.get_mut(panel_idx) {
-        rect.height = y;
+        rect.height = final_h;
     }
-    if w >= 4
-        && let Some(Decor::Fill { rect, .. }) = out.decor.get_mut(accent_idx)
-    {
-        rect.height = (y - 20).max(4);
-    }
-    out.height = y.max(1);
+    out.height = final_h;
     out
 }
 
@@ -2854,7 +3585,7 @@ mod tests {
         msg: &Message,
         width: i32,
         expanded: &HashSet<String>,
-        metrics: &mut FixedMetrics,
+        metrics: &mut dyn TextMetrics,
     ) -> MessageLayout {
         layout_message(
             msg,
@@ -3224,8 +3955,12 @@ mod tests {
     #[test]
     fn demo_user_image_attachment_lays_out_with_image_decor() {
         let sessions = crate::source::demo_sessions().expect("demo fixtures");
-        let primary = &sessions[0].messages;
-        let user = primary
+        let rich = sessions
+            .iter()
+            .find(|s| s.id == crate::source::DEMO_RICH_SESSION_ID)
+            .expect("rich fixture session");
+        let user = rich
+            .messages
             .iter()
             .find(|m| m.id() == "msg_demo_user1")
             .expect("user message with image attachment");
@@ -3478,7 +4213,11 @@ mod tests {
         assert_eq!(small.lines.len(), huge_layout.lines.len());
 
         let sessions = crate::source::demo_sessions().unwrap();
-        let user = sessions[0]
+        let rich = sessions
+            .iter()
+            .find(|s| s.id == crate::source::DEMO_RICH_SESSION_ID)
+            .expect("rich fixture session");
+        let user = rich
             .messages
             .iter()
             .find(|m| m.id() == "msg_demo_user1")
@@ -3710,5 +4449,498 @@ mod tests {
             tool_layout.height
         );
         assert!(tool_layout.lines.iter().all(|l| l.text().len() < 700));
+    }
+
+    fn icon_rects(layout: &MessageLayout) -> Vec<(Icon, Rect, PaletteRole)> {
+        layout
+            .decor
+            .iter()
+            .filter_map(|d| match d {
+                Decor::Icon { icon, rect, role } => Some((*icon, *rect, *role)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn redesign_user_notice_tool_and_code_cards_emit_icons_and_mock_geometry() {
+        let mut metrics = FixedMetrics::new();
+        let expanded = HashSet::new();
+
+        // User card: blue right-aligned card + outlined icon buttons.
+        let user = Message::User {
+            id: "u".into(),
+            text: ProseText::live("Test test".into()),
+        };
+        let ul = layout_at(&user, 700, &expanded, &mut metrics);
+        let (bubble, radius, fill, border) = ul
+            .decor
+            .iter()
+            .find_map(|d| match d {
+                Decor::Panel {
+                    rect,
+                    radius,
+                    fill,
+                    border,
+                } => Some((*rect, *radius, *fill, *border)),
+                _ => None,
+            })
+            .expect("user card panel");
+        assert_eq!(radius, 10);
+        assert_eq!(fill, Some(PaletteRole::UserBg));
+        assert_eq!(border, Some(PaletteRole::UserBorder));
+        assert!(bubble.x > 300 && bubble.right() <= 700);
+        let you_run = &ul.lines.iter().find(|l| l.text() == "You").unwrap().runs[0];
+        assert_eq!(you_run.role, PaletteRole::AccentLabel);
+        assert_eq!(you_run.font, FontStyle::SmallBold);
+        assert_eq!(you_run.font.size(&crate::text::FontSet::default()), 11);
+        assert_eq!(bubble.height, 74);
+        assert_eq!(bubble.width, 284);
+        let icons = icon_rects(&ul);
+        assert!(icons.iter().any(|(i, _, _)| *i == Icon::Copy));
+        assert!(icons.iter().any(|(i, _, _)| *i == Icon::Edit));
+        assert!(
+            icons
+                .iter()
+                .filter(|(i, _, _)| matches!(i, Icon::Copy | Icon::Edit))
+                .all(|(_, r, _)| r.width == crate::layout::ICON_SMALL && r.height == ICON_SMALL)
+        );
+        for button in &ul.controls {
+            assert!(button.rect.width >= 40 && button.rect.height >= 24);
+            assert!(
+                icons
+                    .iter()
+                    .any(|(_, r, _)| button.rect.contains(r.x + 1, r.y + 1)),
+                "button {:?} should contain its icon",
+                button.kind
+            );
+            assert!(
+                ul.hit_control(button.rect.x + 3, button.rect.y + 3)
+                    .is_some()
+            );
+        }
+
+        // Success notice: full-width white card with green check circle.
+        let notice = Message::Notice(opencode_kit::model::Notice {
+            id: "ready".into(),
+            kind: NoticeKind::Text("Everything is ready for review.".into()),
+        });
+        let nl = layout_at(&notice, 700, &expanded, &mut metrics);
+        let panel = nl
+            .decor
+            .iter()
+            .find_map(|d| match d {
+                Decor::Panel {
+                    rect,
+                    radius,
+                    fill,
+                    border,
+                } => Some((*rect, *radius, *fill, *border)),
+                _ => None,
+            })
+            .expect("notice card");
+        assert_eq!(panel.1, 10);
+        assert_eq!(panel.2, Some(PaletteRole::NoticeBg));
+        assert_eq!(panel.3, Some(PaletteRole::NoticeBorder));
+        assert!(panel.0.x >= 10 && panel.0.right() <= 700);
+        assert!(
+            nl.lines
+                .iter()
+                .any(|l| l.text().contains("Everything is ready"))
+        );
+        assert_eq!(panel.0.height, 40);
+        let ni = icon_rects(&nl);
+        assert!(
+            ni.iter()
+                .any(|(i, r, role)| *i == Icon::CheckCircle
+                    && *role == PaletteRole::Success
+                    && r.width == ICON_MEDIUM
+                    && r.height == ICON_MEDIUM)
+        );
+
+        let error_notice = Message::Notice(opencode_kit::model::Notice {
+            id: "bad".into(),
+            kind: NoticeKind::Text("Request failed badly".into()),
+        });
+        let el = layout_at(&error_notice, 700, &expanded, &mut metrics);
+        assert!(
+            icon_rects(&el)
+                .iter()
+                .any(|(i, _, r)| { *i == Icon::AlertCircle && *r == PaletteRole::ErrorIcon })
+        );
+
+        // Tool-only assistant message renders a standalone full-width tool row.
+        let wire = json!({"data": [{
+            "id": "tool_only",
+            "type": "assistant",
+            "time": {"created": 10, "completed": 20},
+            "content": [{
+                "type": "tool",
+                "id": "call_read",
+                "name": "read_file",
+                "state": {
+                    "status": "completed",
+                    "input": {"filePath": "src/transcript.rs"},
+                    "content": [{"type": "text", "text": "file body"}]
+                }
+            }]
+        }]});
+        let tool_msg = parse_messages(&wire).remove(0);
+        let tl = layout_at(&tool_msg, 700, &expanded, &mut metrics);
+        assert!(tl.decor.iter().any(|d| matches!(
+            d,
+            Decor::Panel {
+                border: Some(PaletteRole::ToolBorder),
+                ..
+            }
+        )));
+        assert!(!tl.decor.iter().any(|d| matches!(
+            d,
+            Decor::Panel {
+                fill: Some(PaletteRole::AssistantBg),
+                ..
+            }
+        )));
+        let ti = icon_rects(&tl);
+        assert!(ti.iter().any(|(i, _, _)| *i == Icon::ChevronRight));
+        assert!(
+            ti.iter()
+                .any(|(i, r, _)| *i == Icon::ChevronRight && r.width == ICON_TOOL_CHEVRON)
+        );
+        assert!(
+            ti.iter()
+                .any(|(i, r, _)| *i == Icon::Tool && r.width == ICON_TOOL)
+        );
+        assert!(
+            ti.iter().any(|(i, r, role)| *i == Icon::CheckCircle
+                && *role == PaletteRole::Success
+                && r.width == ICON_STATUS)
+        );
+        assert!(tl.lines.iter().any(|l| l.text().contains("read_file")));
+        let name_run = tl
+            .lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .find(|r| r.text == "read_file")
+            .expect("tool name run");
+        assert_eq!(name_run.font, FontStyle::CodeBold);
+        assert_eq!(
+            name_run.font.size(&crate::text::FontSet::default()),
+            11,
+            "tool name should use the compact 11px mono bold style"
+        );
+        let target_run = tl
+            .lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .find(|r| r.text.contains("src/transcript.rs"))
+            .expect("tool target run");
+        assert_eq!(target_run.font, FontStyle::Meta);
+        assert_eq!(target_run.font.size(&crate::text::FontSet::default()), 12);
+        assert_eq!(target_run.role, PaletteRole::TextSubtle);
+        let name_end = name_run.x.saturating_add(name_run.width);
+        assert!(
+            target_run.x - name_end >= 12,
+            "tool name/target gap should include ~5px extra breathing room, got {}",
+            target_run.x - name_end
+        );
+        assert!(tl.lines.iter().any(|l| l.text().contains("Done")));
+        let toggle = tl
+            .controls
+            .iter()
+            .find(|c| matches!(c.kind, ControlKind::Toggle { .. }))
+            .expect("tool toggle");
+        assert_eq!(toggle.rect.x, 14);
+        assert_eq!(toggle.rect.width, 700 - 2 * 14);
+        assert_eq!(tl.height, 40);
+        let mut open = HashSet::new();
+        open.insert("tool_only:t0".to_string());
+        let ol = layout_at(&tool_msg, 700, &open, &mut metrics);
+        assert!(ol.height > tl.height);
+        assert!(
+            icon_rects(&ol)
+                .iter()
+                .any(|(i, _, _)| *i == Icon::ChevronDown)
+        );
+        assert!(
+            ol.controls
+                .iter()
+                .any(|c| matches!(c.kind, ControlKind::Copy { what: "output", .. }))
+        );
+
+        // Assistant card timestamp + code block syntax/header/copy icon styling.
+        let code_assistant = Message::Assistant(Assistant {
+            id: "code".into(),
+            created: 1_797_687_120_000,
+            completed: opencode_kit::model::OptTimestamp::some(1_797_687_122_000),
+            parts: vec![Part::Text {
+                text: ProseText::live(
+                    "```rust\nfn reply() -> &'static str {\n    \"hi\"\n}\n```".into(),
+                ),
+            }]
+            .into(),
+            ..Default::default()
+        });
+        let al = layout_at(&code_assistant, 700, &expanded, &mut metrics);
+        let expected_time = crate::timefmt::format_hhmm(1_797_687_120_000).unwrap();
+        let time_run = al
+            .lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .find(|r| r.text.contains(&expected_time))
+            .expect("assistant timestamp run");
+        assert_eq!(time_run.role, PaletteRole::TextSubtle);
+        assert_eq!(time_run.font, FontStyle::Small);
+        let assistant_run = al
+            .lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .find(|r| r.text == "Assistant")
+            .expect("assistant label run");
+        assert_eq!(assistant_run.role, PaletteRole::AccentLabel);
+        assert_eq!(assistant_run.font, FontStyle::SmallBold);
+        assert!(al.decor.iter().any(|d| matches!(
+            d,
+            Decor::Panel {
+                fill: Some(PaletteRole::CodeHeaderBg),
+                ..
+            }
+        )));
+        assert!(al.decor.iter().any(|d| matches!(
+            d,
+            Decor::Panel {
+                fill: Some(PaletteRole::CodeBg),
+                border: Some(PaletteRole::CodeBorder),
+                radius: 10,
+                ..
+            }
+        )));
+        let code_panel_height = al
+            .decor
+            .iter()
+            .find_map(|d| match d {
+                Decor::Panel {
+                    rect,
+                    fill: Some(PaletteRole::CodeBg),
+                    border: Some(PaletteRole::CodeBorder),
+                    ..
+                } => Some(rect.height),
+                _ => None,
+            })
+            .expect("code block panel");
+        assert_eq!(code_panel_height, 102);
+        let code_copy = al
+            .controls
+            .iter()
+            .find(|c| matches!(c.kind, ControlKind::Copy { what: "code", .. }))
+            .expect("code copy control");
+        assert!(
+            icon_rects(&al)
+                .iter()
+                .any(|(i, r, _)| *i == Icon::Copy && code_copy.rect.contains(r.x + 1, r.y + 1))
+        );
+        assert!(
+            al.lines
+                .iter()
+                .flat_map(|l| &l.runs)
+                .any(|r| r.text == "fn" && r.role == PaletteRole::CodeKeyword)
+        );
+        assert!(
+            al.lines
+                .iter()
+                .flat_map(|l| &l.runs)
+                .any(|r| r.text.contains("hi") && r.role == PaletteRole::CodeString)
+        );
+
+        // Missing/zero timestamp is omitted.
+        let no_time = Message::Assistant(Assistant {
+            id: "none".into(),
+            created: 0,
+            completed: opencode_kit::model::OptTimestamp::some(1),
+            parts: vec![Part::Text {
+                text: ProseText::live("hello".into()),
+            }]
+            .into(),
+            ..Default::default()
+        });
+        let ntl = layout_at(&no_time, 500, &expanded, &mut metrics);
+        assert!(!ntl.lines.iter().any(|l| l.text() == "00:00"));
+    }
+
+    /// Deterministic proportional metrics approximating Lato/DejaVu metrics
+    /// at the design scale (without depending on a display backend) so the
+    /// mock's compact vertical rhythm can be asserted precisely.
+    struct CompactMetrics;
+
+    impl TextMetrics for CompactMetrics {
+        fn width(&mut self, style: FontStyle, text: &str) -> i32 {
+            let fonts = crate::text::FontSet::default();
+            let spec = fonts.font_spec(style);
+            let mono = spec.family.eq_ignore_ascii_case("monospace")
+                || spec.family.to_ascii_lowercase().contains("mono");
+            let per = if mono {
+                (spec.size * 6 + 5) / 10
+            } else {
+                (spec.size * 45 + 50) / 100
+            };
+            let per = if spec.bold && !mono {
+                (per * 11 + 5) / 10
+            } else {
+                per
+            };
+            text.chars().count() as i32 * per
+        }
+
+        fn font_metrics(&mut self, style: FontStyle) -> rsfusion::canvas::FontMetrics {
+            let fonts = crate::text::FontSet::default();
+            let size = style.size(&fonts);
+            rsfusion::canvas::FontMetrics {
+                height: size + 2,
+                ascent: size + 1,
+                descent: 1,
+            }
+        }
+    }
+
+    #[test]
+    fn quote_bar_is_a_rounded_capsule_panel_and_footer_uses_small_muted_type() {
+        let assistant = Message::Assistant(Assistant {
+            id: "quote".into(),
+            created: 1_797_687_120_000,
+            completed: opencode_kit::model::OptTimestamp::some(1_797_687_122_000),
+            parts: vec![Part::Text {
+                text: ProseText::live(
+                    "### Demo reply\n\n> Test test\n\n```rust\nfn x() {}\n```\n\nEverything works offline with `--live`."
+                        .into(),
+                ),
+            }]
+            .into(),
+            ..Default::default()
+        });
+        let mut metrics = CompactMetrics;
+        let layout = layout_at(&assistant, 968, &HashSet::new(), &mut metrics);
+        let quote_bar = layout
+            .decor
+            .iter()
+            .find_map(|d| match d {
+                Decor::Panel {
+                    rect,
+                    radius,
+                    fill: Some(PaletteRole::Accent),
+                    border: None,
+                } => Some((*rect, *radius)),
+                _ => None,
+            })
+            .expect("rounded quote bar panel");
+        assert_eq!(quote_bar.1, 2);
+        assert_eq!(quote_bar.0.width, 4);
+        assert!(
+            !layout.decor.iter().any(|d| matches!(
+                d,
+                Decor::Fill {
+                    role: PaletteRole::Accent,
+                    ..
+                }
+            )),
+            "quote bar should not be painted as a square Decor::Fill"
+        );
+        let heading_run = layout
+            .lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .find(|r| r.text == "Demo reply")
+            .expect("heading run");
+        assert_eq!(heading_run.font, FontStyle::H3);
+        assert_eq!(heading_run.font.size(&crate::text::FontSet::default()), 16);
+        let footer_run = layout
+            .lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .find(|r| r.text.contains("Everything works offline"))
+            .expect("footer run");
+        assert_eq!(footer_run.font, FontStyle::Small);
+        assert_eq!(footer_run.role, PaletteRole::TextMuted);
+        let inline_run = layout
+            .lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .find(|r| r.background == Some(PaletteRole::InlineCodeBg))
+            .expect("inline code run in footer");
+        assert_eq!(inline_run.font, FontStyle::Code);
+        assert_eq!(inline_run.font.size(&crate::text::FontSet::default()), 11);
+    }
+
+    #[test]
+    fn redesign_vertical_rhythm_matches_mock_targets_at_940px_card_width() {
+        let mut metrics = CompactMetrics;
+        let expanded = HashSet::new();
+        // Canvas width 968 = 14px margins + 940px card + 14px margins.
+        let width = 968;
+
+        let notice = Message::Notice(opencode_kit::model::Notice {
+            id: "ready".into(),
+            kind: NoticeKind::Text("Everything is ready for review.".into()),
+        });
+        let nl = layout_at(&notice, width, &expanded, &mut metrics);
+        assert_eq!(nl.height, 40, "notice card");
+
+        let user = Message::User {
+            id: "u".into(),
+            text: ProseText::live("Test test".into()),
+        };
+        let ul = layout_at(&user, width, &expanded, &mut metrics);
+        assert_eq!(ul.height, 74, "user card");
+
+        let tool_wire = json!({"data": [{
+            "id": "tool_only",
+            "type": "assistant",
+            "time": {"created": 10, "completed": 20},
+            "content": [{
+                "type": "tool",
+                "id": "call_read",
+                "name": "read_file",
+                "state": {
+                    "status": "completed",
+                    "input": {"filePath": "src/transcript.rs"},
+                    "content": [{"type": "text", "text": "file body"}]
+                }
+            }]
+        }]});
+        let tool_msg = parse_messages(&tool_wire).remove(0);
+        let tl = layout_at(&tool_msg, width, &expanded, &mut metrics);
+        assert_eq!(tl.height, 40, "tool row");
+
+        let assistant = Message::Assistant(Assistant {
+            id: "demo_stream".into(),
+            created: 1_797_687_120_000,
+            parts: vec![Part::Text {
+                text: ProseText::live(
+                    "### Demo reply\n\nI received your message:\n\n> Test test\n\nThis response is streamed from a background worker thread and delivered through RSFusion's `mpsc` wake channel. Try folding reasoning, expanding the tool card, dragging to select text, or pressing `Ctrl/Cmd+C` to copy the selection.\n\n```rust\nfn reply() -> &'static str {\n    \"streamed from the local demo source\"\n}\n```\n\nEverything here works offline — run with `--live` (or set `OPENCODE_SERVER_URL`) to connect to an OpenCode server.".into(),
+                ),
+            }]
+            .into(),
+            ..Default::default()
+        });
+        let al = layout_at(&assistant, width, &expanded, &mut metrics);
+        let code_h = al
+            .decor
+            .iter()
+            .find_map(|d| match d {
+                Decor::Panel {
+                    rect,
+                    fill: Some(PaletteRole::CodeBg),
+                    border: Some(PaletteRole::CodeBorder),
+                    ..
+                } => Some(rect.height),
+                _ => None,
+            })
+            .expect("code block");
+        assert_eq!(code_h, 102, "code block");
+        assert_eq!(al.height, 325, "assistant card");
+        let full_sequence = nl.height + 14 + ul.height + 14 + tl.height + 14 + al.height;
+        assert_eq!(full_sequence, 521, "full mock message sequence");
+        // Keep explicit target windows documented: ~40/74/40/325/102/~520.
+        assert!((320..=330).contains(&al.height));
+        assert!((514..=528).contains(&full_sequence));
     }
 }

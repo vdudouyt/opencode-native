@@ -235,6 +235,7 @@ impl App {
     }
 
     fn apply_resolved_theme(&mut self, resolved: ResolvedTheme) {
+        crate::icons::clear_cache();
         self.palette = resolved.palette;
         self.canvas_theme = resolved.canvas_theme;
         let shell: ShellColors = self.palette.shell();
@@ -1304,18 +1305,54 @@ mod tests {
 
     #[test]
     fn demo_initial_opens_first_session_and_sets_up_streaming() {
-        let (app, _rx) = demo_app_with_channel();
-        assert_eq!(app.sessions.len(), 3);
+        let (mut app, _rx) = demo_app_with_channel();
+        assert_eq!(app.sessions.len(), 4);
         assert_eq!(app.selected.as_deref(), Some(DEMO_SESSION_ID));
-        assert_eq!(app.visible_sessions.len(), 3);
+        assert_eq!(app.visible_sessions.len(), 4);
         assert_eq!(app.project_rows.get().len(), 3); // All + 2 projects
         assert!(app.generation.is_some());
         let bridge = app.document.borrow();
         assert_eq!(bridge.session_id, DEMO_SESSION_ID);
         assert!(matches!(bridge.view, ConversationViewState::Ready));
         assert!(bridge.doc.is_some());
+        // Default transcript is only the clean mock sequence (4 messages).
+        let default_messages = app.sessions[0].doc.borrow();
+        assert_eq!(default_messages.message_count(), 4);
+        assert!(
+            default_messages
+                .messages()
+                .iter()
+                .all(|m| !matches!(m, Message::Assistant(a) if a.has_error()))
+        );
+        drop(default_messages);
         drop(bridge);
         assert_eq!(app.session_title.get(), "Refactor transcript layout");
+
+        // The richer fixture history stays reachable from the sidebar.
+        assert!(
+            app.visible_sessions
+                .iter()
+                .any(|id| id == source::DEMO_RICH_SESSION_ID)
+        );
+        let rich = app
+            .sessions
+            .iter()
+            .find(|s| s.id == source::DEMO_RICH_SESSION_ID)
+            .expect("rich demo session");
+        assert!(
+            rich.doc
+                .borrow()
+                .messages()
+                .iter()
+                .any(|m| matches!(m, Message::Assistant(a) if a.has_error()))
+        );
+        app.open_session(source::DEMO_RICH_SESSION_ID.into());
+        assert_eq!(app.selected.as_deref(), Some(source::DEMO_RICH_SESSION_ID));
+        assert_eq!(
+            app.document.borrow().session_id,
+            source::DEMO_RICH_SESSION_ID
+        );
+        assert_eq!(app.session_title.get(), "Rich transcript fixtures");
     }
 
     #[test]
@@ -1980,5 +2017,22 @@ mod tests {
             ConversationViewState::Error { .. }
         ));
         assert!(!*app.show_jump_latest.get());
+    }
+
+    #[test]
+    fn applying_theme_refresh_invalidates_icon_cache() {
+        let mut app = App::new(SourceMode::Demo);
+        let before = crate::icons::clear_count();
+        let palette = app.palette;
+        let _ = crate::icons::icon_image(
+            crate::icons::Icon::Copy,
+            crate::theme::PaletteRole::TextMuted,
+            palette.color(crate::theme::PaletteRole::TextMuted),
+            14,
+            14,
+        );
+        let resolved = ResolvedTheme::from_base(rsfusion::theme::Theme::light());
+        app.apply_resolved_theme(resolved);
+        assert!(crate::icons::clear_count() > before);
     }
 }

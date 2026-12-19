@@ -7,10 +7,103 @@
 #![allow(clippy::too_many_arguments)] // wrapping helpers pass explicit cursor/state
 
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 
 use rsfusion::canvas::{Canvas, FontMetrics, FontSpec};
 
 use crate::theme::PaletteRole;
+
+/// Transcript-redesign logical type scale. The mock's 940px card and padding
+/// fit its 157-character first body line with Lato at 13px (14px overflows by
+/// roughly 70px on Linux), so the design scale is pinned to the measured
+/// mock geometry rather than bloating with the host theme's UI font size.
+pub const DESIGN_BODY_PX: i32 = 13;
+pub const DESIGN_SMALL_PX: i32 = 11;
+pub const DESIGN_META_PX: i32 = 12;
+pub const DESIGN_H1_PX: i32 = 20;
+pub const DESIGN_H2_PX: i32 = 16;
+pub const DESIGN_H3_PX: i32 = 16;
+pub const DESIGN_CODE_PX: i32 = 11;
+
+/// On Linux, prefer the bundled-installed Lato family as the design UI face
+/// when it is actually present. macOS keeps the OS SF/UI theme family and
+/// Windows keeps its native UI family (the theme family is only overridden
+/// when a reliably installed design face is found on Linux).
+#[cfg(target_os = "linux")]
+fn font_file_installed(target: &'static str) -> bool {
+    let mut roots = vec![
+        std::path::PathBuf::from("/usr/share/fonts"),
+        std::path::PathBuf::from("/usr/local/share/fonts"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        roots.push(home.join(".fonts"));
+        roots.push(home.join(".local/share/fonts"));
+    }
+    roots
+        .iter()
+        .any(|root| font_file_exists(root, target, 6))
+}
+
+#[cfg(target_os = "linux")]
+fn lato_available() -> bool {
+    use std::sync::OnceLock;
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| font_file_installed("Lato-Regular.ttf"))
+}
+
+#[cfg(target_os = "linux")]
+fn lato_medium_available() -> bool {
+    use std::sync::OnceLock;
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| font_file_installed("Lato-Medium.ttf"))
+}
+
+#[cfg(target_os = "linux")]
+fn font_file_exists(dir: &Path, target: &str, depth: u8) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(target))
+        {
+            return true;
+        }
+        if file_type.is_dir() && depth > 0 && font_file_exists(&path, target, depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn design_ui_family(theme_family: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if lato_available() {
+            return "Lato".to_string();
+        }
+    }
+    theme_family.to_string()
+}
+
+fn design_heading_family(ui_family: &str) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if ui_family.eq_ignore_ascii_case("Lato") && lato_medium_available() {
+            return "Lato Medium".to_string();
+        }
+    }
+    ui_family.to_string()
+}
 
 /// A small set of typographic roles used by the conversation renderer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -23,19 +116,28 @@ pub enum FontStyle {
     SmallBold,
     SmallItalic,
     SmallBoldItalic,
+    /// 12px proportional metadata/targets (tool paths), between Small and Body.
+    Meta,
     H1,
     H2,
     H3,
     Code,
+    CodeBold,
 }
 
-/// Resolved default UI and monospace font settings from RSFusion's theme.
+/// Resolved design UI and monospace font settings.
 ///
-/// All canvas text roles derive their family/size/weight from the OS theme's
-/// `ui_font` / `monospace_font` so canvas text matches native widgets.
+/// UI size and weight come from the mock's logical scale; the UI family comes
+/// from the OS theme (preferring installed Lato on Linux) and the monospace
+/// family comes from the OS theme so code still matches native fixed-pitch
+/// editors. Dark/high-contrast modes keep the same geometry and rely on the
+/// palette roles for adaptation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontSet {
     pub ui_family: String,
+    /// Display-heading face (Lato Medium on Linux when installed), still drawn
+    /// with the non-bold flag so headings stay regular/medium, not heavy.
+    pub heading_family: String,
     pub ui_size: i32,
     pub ui_bold: bool,
     pub ui_italic: bool,
@@ -55,11 +157,12 @@ impl FontSet {
     pub fn from_theme(theme: &rsfusion::theme::Theme) -> Self {
         let ui = &theme.ui_font;
         let mono = &theme.monospace_font;
-        let ui_size = if ui.size > 0 { ui.size } else { 13 };
-        let mono_size = if mono.size > 0 { mono.size } else { ui_size };
+        let ui_family = design_ui_family(&ui.family);
+        let heading_family = design_heading_family(&ui_family);
         Self {
-            ui_family: ui.family.clone(),
-            ui_size,
+            ui_family,
+            heading_family,
+            ui_size: DESIGN_BODY_PX,
             ui_bold: ui.bold,
             ui_italic: ui.italic,
             mono_family: if mono.family.is_empty() {
@@ -67,19 +170,25 @@ impl FontSet {
             } else {
                 mono.family.clone()
             },
-            mono_size,
+            mono_size: DESIGN_CODE_PX,
             mono_bold: mono.bold,
             mono_italic: mono.italic,
         }
     }
 
-    fn scaled(&self, num: i32, den: i32) -> i32 {
-        ((self.ui_size * num + den / 2) / den).max(1)
+    fn ui_spec(&self, size: i32, bold: bool, italic: bool) -> FontSpec {
+        self.ui_spec_family(&self.ui_family, size, bold, italic)
     }
 
-    fn ui_spec(&self, size: i32, bold: bool, italic: bool) -> FontSpec {
+    fn ui_spec_family(
+        &self,
+        family: &str,
+        size: i32,
+        bold: bool,
+        italic: bool,
+    ) -> FontSpec {
         FontSpec {
-            family: self.ui_family.clone(),
+            family: family.to_string(),
             size,
             bold,
             italic,
@@ -87,25 +196,42 @@ impl FontSet {
         }
     }
 
-    /// Concrete canvas font for a semantic style, inheriting the theme's
-    /// families/sizes and toggling weight/slant per style.
+    fn heading_spec(&self, size: i32) -> FontSpec {
+        self.ui_spec_family(&self.heading_family, size, false, false)
+    }
+
+    /// Concrete canvas font for a semantic style at the transcript-redesign
+    /// logical scale. Headings are regular weight (Canvas only exposes a bold
+    /// flag, and the mock's display headings are regular/medium, not heavy);
+    /// strong weight is reserved for small labels, inline bold and tool names.
     pub fn font_spec(&self, style: FontStyle) -> FontSpec {
+        let body = DESIGN_BODY_PX;
+        let small = DESIGN_SMALL_PX;
+        let code = DESIGN_CODE_PX;
         match style {
-            FontStyle::Body => self.ui_spec(self.ui_size, self.ui_bold, self.ui_italic),
-            FontStyle::BodyBold => self.ui_spec(self.ui_size, true, self.ui_italic),
-            FontStyle::BodyItalic => self.ui_spec(self.ui_size, self.ui_bold, true),
-            FontStyle::BodyBoldItalic => self.ui_spec(self.ui_size, true, true),
-            FontStyle::Small => self.ui_spec(self.scaled(12, 13), self.ui_bold, self.ui_italic),
-            FontStyle::SmallBold => self.ui_spec(self.scaled(12, 13), true, self.ui_italic),
-            FontStyle::SmallItalic => self.ui_spec(self.scaled(12, 13), self.ui_bold, true),
-            FontStyle::SmallBoldItalic => self.ui_spec(self.scaled(12, 13), true, true),
-            FontStyle::H1 => self.ui_spec(self.scaled(21, 13), true, false),
-            FontStyle::H2 => self.ui_spec(self.scaled(17, 13), true, false),
-            FontStyle::H3 => self.ui_spec(self.scaled(15, 13), true, false),
+            FontStyle::Body => self.ui_spec(body, self.ui_bold, self.ui_italic),
+            FontStyle::BodyBold => self.ui_spec(body, true, self.ui_italic),
+            FontStyle::BodyItalic => self.ui_spec(body, self.ui_bold, true),
+            FontStyle::BodyBoldItalic => self.ui_spec(body, true, true),
+            FontStyle::Small => self.ui_spec(small, self.ui_bold, self.ui_italic),
+            FontStyle::SmallBold => self.ui_spec(small, true, self.ui_italic),
+            FontStyle::SmallItalic => self.ui_spec(small, self.ui_bold, true),
+            FontStyle::SmallBoldItalic => self.ui_spec(small, true, true),
+            FontStyle::Meta => self.ui_spec(DESIGN_META_PX, self.ui_bold, self.ui_italic),
+            FontStyle::H1 => self.heading_spec(DESIGN_H1_PX),
+            FontStyle::H2 => self.heading_spec(DESIGN_H2_PX),
+            FontStyle::H3 => self.heading_spec(DESIGN_H3_PX),
             FontStyle::Code => FontSpec {
                 family: self.mono_family.clone(),
-                size: self.mono_size,
+                size: code,
                 bold: self.mono_bold,
+                italic: self.mono_italic,
+                underline: false,
+            },
+            FontStyle::CodeBold => FontSpec {
+                family: self.mono_family.clone(),
+                size: code,
+                bold: true,
                 italic: self.mono_italic,
                 underline: false,
             },
@@ -120,10 +246,12 @@ impl FontStyle {
             FontStyle::BodyItalic | FontStyle::BodyBoldItalic => FontStyle::BodyBoldItalic,
             FontStyle::Small | FontStyle::SmallBold => FontStyle::SmallBold,
             FontStyle::SmallItalic | FontStyle::SmallBoldItalic => FontStyle::SmallBoldItalic,
+            FontStyle::Meta => FontStyle::Meta,
             FontStyle::H1 => FontStyle::H1,
             FontStyle::H2 => FontStyle::H2,
             FontStyle::H3 => FontStyle::H3,
-            FontStyle::Code => FontStyle::Code,
+            FontStyle::Code => FontStyle::CodeBold,
+            FontStyle::CodeBold => FontStyle::CodeBold,
         }
     }
 
@@ -133,10 +261,12 @@ impl FontStyle {
             FontStyle::BodyBold | FontStyle::BodyBoldItalic => FontStyle::BodyBoldItalic,
             FontStyle::Small | FontStyle::SmallItalic => FontStyle::SmallItalic,
             FontStyle::SmallBold | FontStyle::SmallBoldItalic => FontStyle::SmallBoldItalic,
+            FontStyle::Meta => FontStyle::Meta,
             FontStyle::H1 => FontStyle::H1,
             FontStyle::H2 => FontStyle::H2,
             FontStyle::H3 => FontStyle::H3,
             FontStyle::Code => FontStyle::Code,
+            FontStyle::CodeBold => FontStyle::CodeBold,
         }
     }
 
@@ -889,5 +1019,51 @@ mod tests {
         assert!(s.ends_with('…'));
         assert!(m.width(FontStyle::Body, &s) <= 80);
         assert_eq!(ellipsize("short", FontStyle::Body, 200, &mut m), "short");
+    }
+
+    #[test]
+    fn design_font_scale_prefers_lato_on_linux_and_keeps_headings_regular() {
+        let mut theme = rsfusion::theme::Theme::light();
+        theme.ui_font.family = "OS UI".into();
+        theme.monospace_font.family = "OS Mono".into();
+        let fonts = FontSet::from_theme(&theme);
+        #[cfg(target_os = "linux")]
+        {
+            if lato_available() {
+                assert_eq!(fonts.ui_family, "Lato");
+            } else {
+                assert_eq!(fonts.ui_family, "OS UI");
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(fonts.ui_family, "OS UI");
+        assert_eq!(fonts.mono_family, "OS Mono");
+        assert_eq!(fonts.ui_size, DESIGN_BODY_PX);
+        assert_eq!(fonts.mono_size, DESIGN_CODE_PX);
+
+        let body = fonts.font_spec(FontStyle::Body);
+        assert_eq!(body.size, 13);
+        assert!(!body.bold);
+        assert_eq!(fonts.font_spec(FontStyle::SmallBold).size, 11);
+        assert!(fonts.font_spec(FontStyle::SmallBold).bold);
+        assert_eq!(fonts.font_spec(FontStyle::Meta).size, 12);
+        assert!(!fonts.font_spec(FontStyle::Meta).bold);
+        assert_eq!(fonts.font_spec(FontStyle::Code).size, 11);
+        assert_eq!(fonts.font_spec(FontStyle::CodeBold).size, 11);
+        for heading in [FontStyle::H1, FontStyle::H2, FontStyle::H3] {
+            let spec = fonts.font_spec(heading);
+            assert!(!spec.bold, "{heading:?} should use regular weight");
+            assert!(!spec.italic);
+        }
+        assert_eq!(fonts.font_spec(FontStyle::H2).size, 16);
+        assert_eq!(fonts.font_spec(FontStyle::H3).size, 16);
+        #[cfg(target_os = "linux")]
+        if lato_medium_available() && fonts.ui_family == "Lato" {
+            assert_eq!(fonts.heading_family, "Lato Medium");
+            assert_eq!(fonts.font_spec(FontStyle::H3).family, "Lato Medium");
+        }
+        assert!(!fonts.font_spec(FontStyle::H3).bold);
+        // The OS theme remains authoritative for monospace and fallback UI.
+        assert!(FixedMetrics::new().font_metrics(FontStyle::Body).height > 0);
     }
 }

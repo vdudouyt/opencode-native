@@ -340,9 +340,13 @@ mod tests {
         assert!(files[0].media.is_some());
         assert!(files[0].bytes.is_empty());
         assert!(decode_attachment_cached(&files[0]).is_none());
-        // Inline fixture attachments still decode and cache.
+        // Inline fixture attachments in the rich demo session still decode and cache.
         let sessions = crate::source::demo_sessions().expect("demo fixture");
-        let user = sessions[0]
+        let rich = sessions
+            .iter()
+            .find(|s| s.id == crate::source::DEMO_RICH_SESSION_ID)
+            .expect("rich fixture session");
+        let user = rich
             .messages
             .iter()
             .find(|m| m.id() == "msg_demo_user1")

@@ -75,8 +75,14 @@ pub enum PaletteRole {
     Border,
     Text,
     TextMuted,
+    /// Subtle secondary metadata (timestamps, tool targets). Standard light
+    /// uses the mock's #9a9aa0; dark/high-contrast themes fit it to 4.5:1.
+    TextSubtle,
     TextFaint,
     Accent,
+    /// Bright mock accent-label blue in standard light; fitted in dark/high
+    /// contrast.
+    AccentLabel,
     /// Contrast-fitted accent for labels/links drawn on tinted panels.
     AccentText,
 
@@ -93,9 +99,12 @@ pub enum PaletteRole {
     ReasoningText,
 
     CodeBg,
+    CodeHeaderBg,
     CodeBorder,
     CodeText,
     CodeMuted,
+    CodeKeyword,
+    CodeString,
 
     InlineCodeBg,
     InlineCodeText,
@@ -107,6 +116,10 @@ pub enum PaletteRole {
     ToolOk,
     ToolRunning,
     ToolError,
+    /// Vivid success fill used by check-circle icons.
+    Success,
+    /// Vivid error fill used by alert-circle icons.
+    ErrorIcon,
 
     DiffAddBg,
     DiffAddText,
@@ -157,9 +170,11 @@ pub struct Palette {
     pub border: Color,
     pub text: Color,
     pub text_muted: Color,
+    pub text_subtle: Color,
     pub text_faint: Color,
     pub accent: Color,
     pub accent_contrast: Color,
+    pub accent_label: Color,
     pub accent_text: Color,
 
     pub user_bg: Color,
@@ -175,9 +190,12 @@ pub struct Palette {
     pub reasoning_text: Color,
 
     pub code_bg: Color,
+    pub code_header_bg: Color,
     pub code_border: Color,
     pub code_text: Color,
     pub code_muted: Color,
+    pub code_keyword: Color,
+    pub code_string: Color,
 
     pub inline_code_bg: Color,
     pub inline_code_text: Color,
@@ -189,6 +207,8 @@ pub struct Palette {
     pub tool_ok: Color,
     pub tool_running: Color,
     pub tool_error: Color,
+    pub success: Color,
+    pub error_icon: Color,
 
     pub diff_add_bg: Color,
     pub diff_add_text: Color,
@@ -244,22 +264,69 @@ impl Palette {
     /// text colors are checked for readable contrast against their own panels.
     pub fn from_rsfusion(generic: &rs_theme::Palette, mode: ThemeMode) -> Self {
         let dark = mode == ThemeMode::Dark;
-        let canvas_bg = concrete(generic.background);
-        let surface = concrete(generic.surface);
-        let border = concrete(generic.border);
-        let base_text = concrete(generic.foreground);
-        let text = fit_text_on(base_text, &[canvas_bg, surface], base_text);
-        let text_muted = fit_text_on(
-            concrete(generic.muted_foreground),
-            &[canvas_bg, surface],
-            text,
-        );
-        let accent = concrete(generic.accent);
-        let selection = concrete(generic.selection);
-        let link = concrete(generic.link);
-        let error = concrete(generic.error);
-        let success = concrete(generic.success);
+        let generic_bg = concrete(generic.background);
+        let generic_fg = concrete(generic.foreground);
+        let generic_border = concrete(generic.border);
+        let high_contrast = contrast_ratio(generic_fg, generic_bg) >= 12.0
+            && contrast_ratio(generic_border, generic_bg) >= 7.0;
+        let mock_light = !dark && !high_contrast;
 
+        // Light standard appearance follows the transcript-redesign mock
+        // tokens exactly; dark/high-contrast OS themes keep deriving from the
+        // OS-resolved palette so accessibility settings still flow through.
+        let (
+            canvas_bg,
+            surface,
+            border,
+            base_text,
+            base_muted,
+            accent,
+            selection,
+            link,
+            error,
+            success,
+        ) = if mock_light {
+            (
+                rgb(0xf5, 0xf5, 0xf7),
+                rgb(0xff, 0xff, 0xff),
+                rgb(0xe2, 0xe2, 0xe7),
+                rgb(0x1d, 0x1d, 0x1f),
+                rgb(0x6e, 0x6e, 0x73),
+                rgb(0x00, 0x7a, 0xff),
+                rgb(0xb6, 0xd7, 0xff),
+                rgb(0x00, 0x7a, 0xff),
+                rgb(0xd7, 0x00, 0x15),
+                rgb(0x28, 0xc8, 0x40),
+            )
+        } else {
+            (
+                generic_bg,
+                concrete(generic.surface),
+                generic_border,
+                generic_fg,
+                concrete(generic.muted_foreground),
+                concrete(generic.accent),
+                concrete(generic.selection),
+                concrete(generic.link),
+                concrete(generic.error),
+                concrete(generic.success),
+            )
+        };
+        let text = fit_text_on(base_text, &[canvas_bg, surface], base_text);
+        let text_muted = fit_text_on(base_muted, &[canvas_bg, surface], text);
+
+        // Standard light uses the mock's subtle secondary metadata token
+        // directly (intentional low-emphasis timestamps/tool targets). Dark
+        // and high-contrast modes keep a fitted variant at 4.5:1.
+        let text_subtle = if mock_light {
+            rgb(0x9a, 0x9a, 0xa0)
+        } else {
+            fit_text_on(
+                mix(base_muted, canvas_bg, 0.18),
+                &[canvas_bg, surface],
+                text,
+            )
+        };
         // Faint labels still need WCAG AA 4.5:1 for small text. Keep them a
         // little softer than muted text, but fit the contrast to both canvas
         // and card surfaces.
@@ -277,33 +344,90 @@ impl Palette {
             })
             .unwrap_or(rgb(0xff, 0xff, 0xff));
 
-        let user_bg = mix(surface, accent, if dark { 0.16 } else { 0.12 });
-        let user_border = mix(border, accent, 0.42);
+        let user_bg = if mock_light {
+            rgb(0xe8, 0xf1, 0xff)
+        } else {
+            mix(surface, accent, if dark { 0.16 } else { 0.12 })
+        };
+        let user_border = if mock_light {
+            rgb(0xc4, 0xdd, 0xfb)
+        } else {
+            mix(border, accent, 0.42)
+        };
         let user_text = fit_text(text, user_bg, text);
         let user_muted = fit_text(text_muted, user_bg, text);
 
         let assistant_bg = surface;
         let assistant_border = border;
 
-        let reasoning_bg = mix(surface, canvas_bg, 0.42);
-        let reasoning_border = mix(border, text, 0.08);
+        let reasoning_bg = if mock_light {
+            mix(surface, canvas_bg, 0.55)
+        } else {
+            mix(surface, canvas_bg, 0.42)
+        };
+        let reasoning_border = if mock_light {
+            border
+        } else {
+            mix(border, text, 0.08)
+        };
         let reasoning_text = fit_text(text_muted, reasoning_bg, text);
 
-        let code_bg = mix(canvas_bg, surface, 0.45);
+        let code_bg = if mock_light {
+            rgb(0xf7, 0xf7, 0xfa)
+        } else {
+            mix(canvas_bg, surface, 0.45)
+        };
+        let code_header_bg = if mock_light {
+            rgb(0xef, 0xef, 0xf3)
+        } else {
+            mix(surface, canvas_bg, 0.55)
+        };
         let code_border = border;
         let code_text = fit_text(text, code_bg, text);
-        let code_muted = fit_text(text_muted, code_bg, text);
+        let code_muted = fit_text_on(text_muted, &[code_header_bg, code_bg], text);
+        let code_keyword = if mock_light {
+            fit_text_on(rgb(0x05, 0x50, 0xae), &[code_bg], text)
+        } else {
+            fit_text_on(mix(link, text, 0.15), &[code_bg], text)
+        };
+        let code_string = if mock_light {
+            fit_text_on(rgb(0x0a, 0x6e, 0x2f), &[code_bg], text)
+        } else {
+            fit_text_on(success, &[code_bg], text)
+        };
 
-        let inline_code_bg = mix(surface, text, 0.10);
-        let inline_code_text = fit_text(mix(text, link, 0.22), inline_code_bg, text);
+        let inline_code_bg = if mock_light {
+            rgb(0xef, 0xef, 0xf3)
+        } else {
+            mix(surface, text, 0.10)
+        };
+        let inline_code_text = if mock_light {
+            fit_text_on(text, &[inline_code_bg], text)
+        } else {
+            fit_text_on(mix(text, link, 0.22), &[inline_code_bg], text)
+        };
 
-        let tool_bg = mix(surface, canvas_bg, 0.35);
+        let tool_bg = if mock_light {
+            surface
+        } else {
+            mix(surface, canvas_bg, 0.35)
+        };
         let tool_border = border;
         let tool_text = fit_text(text, tool_bg, text);
         let tool_muted = fit_text(text_muted, tool_bg, text);
-        let tool_ok = fit_text(success, tool_bg, text);
+        let tool_ok = fit_text_on(success, &[tool_bg], text);
         let tool_running = fit_text(accent, tool_bg, text);
         let tool_error = fit_text(error, tool_bg, text);
+        let success_icon = if mock_light {
+            rgb(0x28, 0xc8, 0x40)
+        } else {
+            concrete(generic.success)
+        };
+        let error_icon = if mock_light {
+            rgb(0xff, 0x3b, 0x30)
+        } else {
+            concrete(generic.error)
+        };
 
         let diff_add_bg = mix(surface, success, if dark { 0.20 } else { 0.14 });
         let diff_add_text = fit_text(
@@ -320,33 +444,73 @@ impl Palette {
         let diff_hunk_bg = mix(surface, accent, if dark { 0.16 } else { 0.12 });
         let diff_hunk_text = fit_text(mix(link, text, 0.10), diff_hunk_bg, text);
 
-        let error_bg = mix(surface, error, if dark { 0.18 } else { 0.10 });
-        let error_border = mix(border, error, 0.50);
-        let error_text = fit_text(mix(error, text, 0.12), error_bg, text);
-        let error_muted = fit_text(mix(error, text_muted, 0.45), error_bg, text);
+        let error_bg = if mock_light {
+            mix(surface, error, 0.06)
+        } else {
+            mix(surface, error, if dark { 0.18 } else { 0.10 })
+        };
+        let error_border = mix(border, error, if mock_light { 0.40 } else { 0.50 });
+        let error_text = fit_text_on(mix(error, text, 0.12), &[error_bg], text);
+        let error_muted = fit_text_on(mix(error, text_muted, 0.45), &[error_bg], text);
 
-        let notice_bg = mix(surface, canvas_bg, 0.45);
+        let notice_bg = if mock_light {
+            surface
+        } else {
+            mix(surface, canvas_bg, 0.45)
+        };
         let notice_border = border;
-        let notice_text = fit_text(text_muted, notice_bg, text);
+        let notice_text = fit_text_on(text, &[notice_bg], text);
         let notice_accent = fit_text(mix(link, accent, 0.25), notice_bg, text);
 
-        let compaction_bg = mix(surface, accent, if dark { 0.11 } else { 0.09 });
-        let compaction_border = mix(border, accent, 0.38);
+        let compaction_bg = if mock_light {
+            surface
+        } else {
+            mix(surface, accent, if dark { 0.11 } else { 0.09 })
+        };
+        let compaction_border = if mock_light {
+            border
+        } else {
+            mix(border, accent, 0.38)
+        };
         let compaction_text = fit_text(text, compaction_bg, text);
-        let compaction_accent = fit_text(accent, compaction_bg, text);
+        let compaction_accent = fit_text_on(accent, &[compaction_bg], text);
 
-        let scrollbar_track = mix(canvas_bg, surface, 0.35);
-        let scrollbar_thumb = mix(border, text_muted, 0.35);
-        let scrollbar_thumb_hover = mix(border, text_muted, 0.68);
+        let scrollbar_track = if mock_light {
+            canvas_bg
+        } else {
+            mix(canvas_bg, surface, 0.35)
+        };
+        let scrollbar_thumb = if mock_light {
+            rgb(0xc5, 0xc5, 0xc8)
+        } else {
+            mix(border, text_muted, 0.35)
+        };
+        let scrollbar_thumb_hover = if mock_light {
+            rgb(0xa8, 0xa8, 0xad)
+        } else {
+            mix(border, text_muted, 0.68)
+        };
 
-        let control_bg = mix(surface, text, if dark { 0.08 } else { 0.06 });
-        let control_bg_hover = mix(surface, text, if dark { 0.16 } else { 0.12 });
+        let control_bg = if mock_light {
+            surface
+        } else {
+            mix(surface, text, if dark { 0.08 } else { 0.06 })
+        };
+        let control_bg_hover = if mock_light {
+            rgb(0xf7, 0xf7, 0xfa)
+        } else {
+            mix(surface, text, if dark { 0.16 } else { 0.12 })
+        };
         let control_border = border;
-        let control_text = fit_text_on(
-            mix(text, accent, 0.20),
-            &[control_bg, control_bg_hover],
-            text,
-        );
+        let control_text = if mock_light {
+            fit_text_on(text, &[control_bg, control_bg_hover], text)
+        } else {
+            fit_text_on(
+                mix(text, accent, 0.20),
+                &[control_bg, control_bg_hover],
+                text,
+            )
+        };
 
         let badge_bg = mix(surface, accent, 0.18);
         let badge_text = fit_text(mix(accent, text, 0.15), badge_bg, text);
@@ -381,6 +545,14 @@ impl Palette {
             ],
             text,
         );
+        // Standard light labels ("Assistant"/"You") use the bright mock blue
+        // rather than the darker contrast-fitted accent; dark/high-contrast
+        // modes reuse the contrast-fitted accent role.
+        let accent_label = if mock_light {
+            rgb(0x00, 0x7a, 0xff)
+        } else {
+            accent_text
+        };
 
         Self {
             mode,
@@ -390,9 +562,11 @@ impl Palette {
             border,
             text,
             text_muted,
+            text_subtle,
             text_faint,
             accent,
             accent_contrast,
+            accent_label,
             accent_text,
 
             user_bg,
@@ -408,9 +582,12 @@ impl Palette {
             reasoning_text,
 
             code_bg,
+            code_header_bg,
             code_border,
             code_text,
             code_muted,
+            code_keyword,
+            code_string,
 
             inline_code_bg,
             inline_code_text,
@@ -422,6 +599,8 @@ impl Palette {
             tool_ok,
             tool_running,
             tool_error,
+            success: success_icon,
+            error_icon,
 
             diff_add_bg,
             diff_add_text,
@@ -472,8 +651,10 @@ impl Palette {
             Border => self.border,
             Text => self.text,
             TextMuted => self.text_muted,
+            TextSubtle => self.text_subtle,
             TextFaint => self.text_faint,
             Accent => self.accent,
+            AccentLabel => self.accent_label,
             AccentText => self.accent_text,
 
             UserBg => self.user_bg,
@@ -489,9 +670,12 @@ impl Palette {
             ReasoningText => self.reasoning_text,
 
             CodeBg => self.code_bg,
+            CodeHeaderBg => self.code_header_bg,
             CodeBorder => self.code_border,
             CodeText => self.code_text,
             CodeMuted => self.code_muted,
+            CodeKeyword => self.code_keyword,
+            CodeString => self.code_string,
 
             InlineCodeBg => self.inline_code_bg,
             InlineCodeText => self.inline_code_text,
@@ -503,6 +687,8 @@ impl Palette {
             ToolOk => self.tool_ok,
             ToolRunning => self.tool_running,
             ToolError => self.tool_error,
+            Success => self.success,
+            ErrorIcon => self.error_icon,
 
             DiffAddBg => self.diff_add_bg,
             DiffAddText => self.diff_add_text,
@@ -676,11 +862,18 @@ mod tests {
             PaletteRole::Surface,
             PaletteRole::Border,
             PaletteRole::Text,
+            PaletteRole::TextSubtle,
+            PaletteRole::AccentLabel,
             PaletteRole::UserBg,
             PaletteRole::AssistantBg,
             PaletteRole::ReasoningBg,
             PaletteRole::CodeBg,
+            PaletteRole::CodeHeaderBg,
+            PaletteRole::CodeKeyword,
+            PaletteRole::CodeString,
             PaletteRole::ToolBg,
+            PaletteRole::Success,
+            PaletteRole::ErrorIcon,
             PaletteRole::DiffAddBg,
             PaletteRole::DiffDelBg,
             PaletteRole::ErrorBg,
@@ -703,13 +896,26 @@ mod tests {
         let dark = Palette::from_rsfusion(&dark_generic, ThemeMode::Dark);
         assert_eq!(light.mode, ThemeMode::Light);
         assert_eq!(dark.mode, ThemeMode::Dark);
-        assert_eq!(light.canvas_bg, light_generic.background);
-        assert_eq!(light.surface, light_generic.surface);
-        assert_eq!(light.border, light_generic.border);
-        assert_eq!(light.text, light_generic.foreground);
-        assert_eq!(light.text_muted, light_generic.muted_foreground);
-        assert_eq!(light.accent, light_generic.accent);
-        assert_eq!(light.selection_bg, light_generic.selection);
+        // Standard light appearance uses the transcript-redesign mock tokens.
+        assert_eq!(light.canvas_bg, rgb(0xf5, 0xf5, 0xf7));
+        assert_eq!(light.surface, rgb(0xff, 0xff, 0xff));
+        assert_eq!(light.border, rgb(0xe2, 0xe2, 0xe7));
+        assert_eq!(light.text, rgb(0x1d, 0x1d, 0x1f));
+        assert_eq!(light.text_muted, rgb(0x6e, 0x6e, 0x73));
+        assert_eq!(light.text_subtle, rgb(0x9a, 0x9a, 0xa0));
+        assert_eq!(light.accent, rgb(0x00, 0x7a, 0xff));
+        assert_eq!(light.accent_label, rgb(0x00, 0x7a, 0xff));
+        assert_ne!(light.accent_label, light.accent_text);
+        assert_eq!(light.selection_bg, rgb(0xb6, 0xd7, 0xff));
+        assert_eq!(light.user_bg, rgb(0xe8, 0xf1, 0xff));
+        assert_eq!(light.user_border, rgb(0xc4, 0xdd, 0xfb));
+        assert_eq!(light.code_bg, rgb(0xf7, 0xf7, 0xfa));
+        assert_eq!(light.code_header_bg, rgb(0xef, 0xef, 0xf3));
+        assert_eq!(light.inline_code_bg, rgb(0xef, 0xef, 0xf3));
+        assert_eq!(light.scrollbar_thumb, rgb(0xc5, 0xc5, 0xc8));
+        assert_eq!(light.success, rgb(0x28, 0xc8, 0x40));
+        assert_eq!(light.error_icon, rgb(0xff, 0x3b, 0x30));
+        assert_eq!(light.control_bg, rgb(0xff, 0xff, 0xff));
         assert_eq!(dark.canvas_bg, dark_generic.background);
         assert_eq!(dark.text, dark_generic.foreground);
         assert_ne!(light.canvas_bg, dark.canvas_bg);
@@ -719,16 +925,21 @@ mod tests {
         assert_concrete(&light);
         assert_concrete(&dark);
 
-        assert_palette_contrast(&light);
-        assert_palette_contrast(&dark);
+        // Standard-light mock intentionally uses the bright label blue and
+        // subtle #9a9aa0 metadata even though they are below 4.5:1 on white;
+        // dark/high-contrast variants remain contrast-fitted.
+        assert_palette_contrast(&light, false);
+        assert_palette_contrast(&dark, true);
     }
 
-    fn assert_palette_contrast(p: &Palette) {
+    fn assert_palette_contrast(p: &Palette, include_mock_subtle_roles: bool) {
         let pairs = [
             ("text/canvas", p.text, p.canvas_bg),
             ("text/surface", p.text, p.surface),
             ("text_muted/canvas", p.text_muted, p.canvas_bg),
             ("text_muted/surface", p.text_muted, p.surface),
+            ("text_subtle/canvas", p.text_subtle, p.canvas_bg),
+            ("text_subtle/surface", p.text_subtle, p.surface),
             ("text_faint/canvas", p.text_faint, p.canvas_bg),
             ("text_faint/surface", p.text_faint, p.surface),
             ("user_text/user_bg", p.user_text, p.user_bg),
@@ -740,6 +951,9 @@ mod tests {
             ),
             ("code_text/code_bg", p.code_text, p.code_bg),
             ("code_muted/code_bg", p.code_muted, p.code_bg),
+            ("code_muted/header", p.code_muted, p.code_header_bg),
+            ("code_keyword/code_bg", p.code_keyword, p.code_bg),
+            ("code_string/code_bg", p.code_string, p.code_bg),
             ("inline_code_text/bg", p.inline_code_text, p.inline_code_bg),
             ("tool_text/tool_bg", p.tool_text, p.tool_bg),
             ("tool_muted/tool_bg", p.tool_muted, p.tool_bg),
@@ -760,6 +974,10 @@ mod tests {
             ("badge_text/badge_bg", p.badge_text, p.badge_bg),
             ("toast_text/toast_bg", p.toast_text, p.toast_bg),
             ("accent_contrast/accent", p.accent_contrast, p.accent),
+            ("accent_label/canvas", p.accent_label, p.canvas_bg),
+            ("accent_label/surface", p.accent_label, p.surface),
+            ("accent_label/user_bg", p.accent_label, p.user_bg),
+            ("accent_label/assistant_bg", p.accent_label, p.assistant_bg),
             ("accent_text/canvas", p.accent_text, p.canvas_bg),
             ("accent_text/surface", p.accent_text, p.surface),
             ("accent_text/user_bg", p.accent_text, p.user_bg),
@@ -771,11 +989,21 @@ mod tests {
             ("accent_text/compaction_bg", p.accent_text, p.compaction_bg),
         ];
         for (name, fg, bg) in pairs {
+            if !include_mock_subtle_roles
+                && (name.starts_with("text_subtle")
+                    || name.starts_with("accent_label"))
+            {
+                continue;
+            }
             let ratio = contrast_ratio(fg, bg);
             assert!(
                 ratio >= 4.5,
                 "{name}: {fg:?} on {bg:?} contrast {ratio:.2} < 4.5"
             );
+        }
+        if !include_mock_subtle_roles {
+            assert_eq!(p.text_subtle, rgb(0x9a, 0x9a, 0xa0));
+            assert_eq!(p.accent_label, rgb(0x00, 0x7a, 0xff));
         }
     }
 
@@ -805,7 +1033,10 @@ mod tests {
         assert!(luminance(palette.assistant_bg) < 0.1);
         assert!(contrast_ratio(palette.text, palette.assistant_bg) > 10.0);
         assert!(contrast_ratio(palette.error_text, palette.error_bg) >= 4.5);
-        assert_palette_contrast(&palette);
+        // High-contrast/dark label and metadata roles stay fitted.
+        assert_eq!(palette.accent_label, palette.accent_text);
+        assert_ne!(palette.text_subtle, rgb(0x9a, 0x9a, 0xa0));
+        assert_palette_contrast(&palette, true);
     }
 
     #[test]
@@ -843,10 +1074,7 @@ mod tests {
         let light_base = rs_theme::Theme::light();
         let light = ResolvedTheme::from_base(light_base);
         assert_eq!(light.mode, ThemeMode::Light);
-        assert_eq!(
-            light.palette.canvas_bg,
-            rs_theme::Palette::light().background
-        );
+        assert_eq!(light.palette.canvas_bg, rgb(0xf5, 0xf5, 0xf7));
         // No environment override: resolve() always follows theme::current().
         let current = ResolvedTheme::resolve();
         assert_eq!(current.mode == ThemeMode::Dark, rs_theme::current().dark);

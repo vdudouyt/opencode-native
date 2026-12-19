@@ -17,11 +17,13 @@ use crate::state::{
     snapshot_messages, snapshots_transcript_signature,
 };
 
-const DEMO_CONVERSATION: &[u8] = include_bytes!("../assets/demo_conversation.json");
+const DEMO_CONVERSATION: &[u8] = include_bytes!("../assets/demo_mock.json");
+const DEMO_RICH_CONVERSATION: &[u8] = include_bytes!("../assets/demo_conversation.json");
 const DEMO_PALETTE: &[u8] = include_bytes!("../assets/demo_palette.json");
 const DEMO_RESEARCH: &[u8] = include_bytes!("../assets/demo_research.json");
 
 pub const DEMO_SESSION_ID: &str = "ses_demo_layout";
+pub const DEMO_RICH_SESSION_ID: &str = "ses_demo_rich";
 pub const DEMO_STREAM_MESSAGE_ID: &str = "msg_demo_stream";
 
 const LIVE_POLL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -56,15 +58,11 @@ fn emit(
 }
 
 const INITIAL_STREAM_CHUNKS: &[&str] = &[
-    " and reuses it while streaming.\n\n",
-    "- only visible messages paint\n",
-    "- selection and controls are hit-tested from cached rectangles\n\n",
-    "```rust\n",
-    "// next chunk arrives on the worker thread\n",
-    "self.ensure_layout(metrics);\n",
-    "paint_visible(self.scroll_y, c.height());\n",
-    "```\n\n",
-    "Everything is ready for review.",
+    "\n\nEverything here works offline — run with ",
+    "`--live`",
+    " (or set ",
+    "`OPENCODE_SERVER_URL`",
+    ") to connect to an OpenCode server.",
 ];
 
 /// Pick demo vs live mode from CLI flags and environment.
@@ -239,14 +237,19 @@ pub fn parse_fixture(bytes: &[u8]) -> Result<Vec<Message>, String> {
 pub fn demo_sessions() -> Result<Vec<SessionSeed>, String> {
     let now = now_ms();
     let conversation = parse_fixture(DEMO_CONVERSATION)?;
+    let rich = parse_fixture(DEMO_RICH_CONVERSATION)?;
     let palette = parse_fixture(DEMO_PALETTE)?;
     let research = parse_fixture(DEMO_RESEARCH)?;
     let conversation_snapshots = snapshot_messages(&conversation);
+    let rich_snapshots = snapshot_messages(&rich);
     let palette_snapshots = snapshot_messages(&palette);
     let research_snapshots = snapshot_messages(&research);
 
     Ok(vec![
         SessionSeed {
+            // Default selected demo transcript: the clean mock final sequence
+            // only (notice, user card, read_file row, streaming Demo reply),
+            // so bottom-follow starts without a sliced preceding message.
             id: DEMO_SESSION_ID.into(),
             title: "Refactor transcript layout".into(),
             project: "opencode-native".into(),
@@ -271,6 +274,21 @@ pub fn demo_sessions() -> Result<Vec<SessionSeed>, String> {
             loaded: true,
             live: false,
             snapshots: Some(palette_snapshots),
+        },
+        SessionSeed {
+            // Preserves the richer fixture history (compaction, attachment,
+            // reasoning, edit/bash tools + diff, shell note, error/retry).
+            id: DEMO_RICH_SESSION_ID.into(),
+            title: "Rich transcript fixtures".into(),
+            project: "opencode-native".into(),
+            directory: "~/projects/opencode-native".into(),
+            model: "Claude Sonnet 4.5".into(),
+            updated_label: "28m".into(),
+            updated_ms: now - 28 * 60_000,
+            messages: rich,
+            loaded: true,
+            live: false,
+            snapshots: Some(rich_snapshots),
         },
         SessionSeed {
             id: "ses_demo_research".into(),
@@ -335,8 +353,7 @@ fn demo_reply_chunks(prompt: &str) -> Vec<String> {
     }
     vec![
         format!("### Demo reply\n\nI received your message:\n\n> {preview}\n\n"),
-        "This response is streamed from a background worker thread and delivered through RSFusion's mpsc wake channel. ".to_string(),
-        "Try folding reasoning, expanding the tool card, dragging to select text, or pressing Ctrl/Cmd+C to copy the selection.\n\n".to_string(),
+        "This response is streamed from a background worker thread and delivered through RSFusion's `mpsc` wake channel. Try folding reasoning, expanding the tool card, dragging to select text, or pressing `Ctrl/Cmd+C` to copy the selection.\n\n".to_string(),
         "```rust\nfn reply() -> &'static str {\n    \"streamed from the local demo source\"\n}\n```\n\n".to_string(),
         "Everything here works offline — run with `--live` (or set `OPENCODE_SERVER_URL`) to connect to an OpenCode server.".to_string(),
     ]
@@ -404,7 +421,7 @@ fn run_demo(
                     return;
                 }
                 stream.next += 1;
-                stream.next_at = now + Duration::from_millis(320);
+                stream.next_at = now + Duration::from_millis(180);
             } else {
                 let done = active.take().expect("active stream");
                 let ev = SourceEvent::AssistantDone {
@@ -1202,12 +1219,84 @@ mod tests {
     use opencode_kit::model::{Message, Part, ToolStatus};
 
     #[test]
-    fn demo_fixtures_parse_into_all_required_message_kinds() {
+    fn default_demo_session_is_clean_mock_sequence() {
         let sessions = demo_sessions().expect("demo fixtures should parse");
-        assert_eq!(sessions.len(), 3);
+        assert_eq!(sessions.len(), 4);
         let primary = &sessions[0];
         assert_eq!(primary.id, DEMO_SESSION_ID);
         let messages = &primary.messages;
+        // The default transcript is exactly the clean mock sequence, so
+        // bottom-follow never shows a sliced preceding card.
+        let ids: Vec<&str> = messages.iter().map(|m| m.id()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "msg_demo_ready",
+                "msg_demo_user3",
+                "msg_demo_tool",
+                DEMO_STREAM_MESSAGE_ID,
+            ]
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::Assistant(a) if a.has_error()))
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::Compaction(_)))
+        );
+        assert!(messages.iter().any(|m| matches!(
+            m,
+            Message::Notice(n) if matches!(&n.kind, opencode_kit::model::NoticeKind::Text(t) if t == "Everything is ready for review.")
+        )));
+        assert!(primary
+            .messages
+            .iter()
+            .any(|m| matches!(m, Message::User { id, text } if id == "msg_demo_user3" && text.as_cow() == "Test test")));
+        let tool_only = primary
+            .messages
+            .iter()
+            .find(|m| m.id() == "msg_demo_tool")
+            .expect("standalone read_file tool message");
+        assert!(matches!(
+            tool_only,
+            Message::Assistant(a) if a.parts.iter().any(|p| matches!(
+                p,
+                Part::Tool(t) if t.name.as_str() == "read_file" && t.status == ToolStatus::Completed
+            ))
+        ));
+        let streaming = messages
+            .iter()
+            .find_map(|m| match m {
+                Message::Assistant(a) if a.id == DEMO_STREAM_MESSAGE_ID => Some(a),
+                _ => None,
+            })
+            .expect("streaming fixture");
+        assert!(streaming.completed.is_none());
+        let stream_text = streaming
+            .parts
+            .iter()
+            .find_map(|p| match p {
+                Part::Text { text } => Some(text.as_cow().into_owned()),
+                _ => None,
+            })
+            .expect("streaming text fixture");
+        assert!(stream_text.contains("### Demo reply"));
+        assert!(stream_text.contains("`Ctrl/Cmd+C`"));
+        assert!(stream_text.contains("fn reply() -> &'static str"));
+    }
+
+    #[test]
+    fn rich_demo_session_preserves_all_fixture_message_kinds() {
+        let sessions = demo_sessions().expect("demo fixtures should parse");
+        let rich_session = sessions
+            .iter()
+            .find(|s| s.id == DEMO_RICH_SESSION_ID)
+            .expect("rich fixture session reachable from sidebar");
+        assert_eq!(rich_session.title, "Rich transcript fixtures");
+        let messages = &rich_session.messages;
         assert!(messages.iter().any(|m| matches!(m, Message::User { .. })));
         assert!(messages.iter().any(|m| matches!(m, Message::Compaction(_))));
         assert!(messages.iter().any(|m| matches!(m, Message::Notice(_))));
@@ -1251,16 +1340,7 @@ mod tests {
                 .map(|o| o.contains("@@") && o.contains("+ "))
                 .unwrap_or(false)
         }));
-        let streaming = messages
-            .iter()
-            .find_map(|m| match m {
-                Message::Assistant(a) if a.id == DEMO_STREAM_MESSAGE_ID => Some(a),
-                _ => None,
-            })
-            .expect("streaming fixture");
-        assert!(streaming.completed.is_none());
         assert!(!assistant.changed().is_empty());
-
         let files = opencode_kit::model::user_files("msg_demo_user1");
         assert_eq!(files.len(), 1);
         let decoded = crate::image::decode_attachment(&files[0]).expect("fixture PNG decodes");
@@ -1806,5 +1886,20 @@ mod tests {
                 .unwrap_or("")
                 .contains("> second")
         );
+    }
+
+    #[test]
+    fn demo_reply_chunks_include_redesigned_markdown_copy() {
+        let chunks = demo_reply_chunks("Test test");
+        let joined = chunks.join("");
+        assert!(joined.contains("### Demo reply"));
+        assert!(joined.contains("> Test test"));
+        assert!(joined.contains("`mpsc`"));
+        assert!(joined.contains("`Ctrl/Cmd+C`"));
+        assert!(joined.contains("```rust\nfn reply() -> &'static str"));
+        assert!(joined.contains("`--live`"));
+        assert!(joined.contains("`OPENCODE_SERVER_URL`"));
+        assert!(joined.contains("Everything here works offline"));
+        assert!(!joined.contains("mpsc wake") || joined.contains("`mpsc` wake"));
     }
 }

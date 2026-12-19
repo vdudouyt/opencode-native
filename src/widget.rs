@@ -24,6 +24,12 @@ use crate::theme::{Palette, PaletteRole};
 const DOC_TOP_PAD: i32 = 14;
 const MESSAGE_GAP: i32 = 14;
 const SCROLLBAR_W: i32 = 10;
+/// Visible scrollbar thumb width; the 10px track around it remains an
+/// invisible, generous drag/hover target.
+const SCROLLBAR_VISUAL_W: i32 = 4;
+/// Thumb sits just inside the card's right edge so card fills cover it and it
+/// only peeks through the transcript's gaps like the redesign mock.
+const SCROLLBAR_CARD_INSET: i32 = 10;
 const WHEEL_STEP: i32 = 64;
 const TOAST_DURATION: Duration = Duration::from_millis(1800);
 const MAX_ERROR_BODY_CHARS: usize = 1200;
@@ -371,12 +377,14 @@ impl ConversationWidget {
             return None;
         }
         let track_w = SCROLLBAR_W.min(self.viewport_w.max(1));
-        let track = Rect::new(
-            (self.viewport_w - SCROLLBAR_W - 2).max(0),
-            track_y,
-            track_w,
-            track_h,
-        );
+        let visual_w = SCROLLBAR_VISUAL_W.min(self.viewport_w.max(1));
+        let card_right = (self.viewport_w - crate::layout::CARD_MARGIN).max(0);
+        let visual_x = (card_right - SCROLLBAR_CARD_INSET)
+            .clamp(0, (self.viewport_w - visual_w).max(0));
+        let visual_center = visual_x + visual_w / 2;
+        let track_x = (visual_center - track_w / 2)
+            .clamp(0, (self.viewport_w - track_w).max(0));
+        let track = Rect::new(track_x, track_y, track_w, track_h);
         let content = self.content_height.max(1) as i64;
         let viewport = self.viewport_h.max(1) as i64;
         let track_i = track.height as i64;
@@ -398,6 +406,15 @@ impl ConversationWidget {
             Rect::new(track.x, thumb_y, track.width, thumb_h),
             max_scroll,
         ))
+    }
+
+    /// Slim visual thumb rect aligned with the larger invisible hit track.
+    fn scrollbar_visual_rect(&self, thumb: Rect) -> Rect {
+        let visual_w = SCROLLBAR_VISUAL_W.min(self.viewport_w.max(1));
+        let card_right = (self.viewport_w - crate::layout::CARD_MARGIN).max(0);
+        let visual_x = (card_right - SCROLLBAR_CARD_INSET)
+            .clamp(0, (self.viewport_w - visual_w).max(0));
+        Rect::new(visual_x, thumb.y, visual_w, thumb.height)
     }
 
     fn send_action(&self, action: WidgetAction) {
@@ -428,6 +445,18 @@ impl ConversationWidget {
             .enumerate()
             .rev()
             .find_map(|(i, c)| c.rect.contains(x, local_y).then(|| (msg.id.clone(), i)))
+    }
+
+    fn control_pick_at(&self, x: i32, y: i32) -> Option<(String, ControlKind)> {
+        let doc_y = y.saturating_add(self.scroll_y);
+        let msg = self.message_at_doc_y(doc_y)?;
+        let local_y = doc_y - msg.top;
+        msg.layout
+            .controls
+            .iter()
+            .rev()
+            .find(|c| c.rect.contains(x, local_y))
+            .map(|c| (msg.id.clone(), c.kind.clone()))
     }
 
     fn pick_at(&self, x: i32, y: i32, metrics: &mut dyn TextMetrics) -> Pick {
@@ -725,7 +754,19 @@ impl ConversationWidget {
         } else {
             w.saturating_sub(2).max(1)
         };
-        let inner_w = panel_w.saturating_sub(pad * 2).max(1);
+        let state_icon = if is_error {
+            Some((crate::icons::Icon::AlertCircle, PaletteRole::ErrorIcon))
+        } else if is_loading {
+            Some((crate::icons::Icon::InfoCircle, PaletteRole::Accent))
+        } else {
+            None
+        };
+        let icon_offset = if state_icon.is_some() {
+            crate::layout::ICON_STATE + 8
+        } else {
+            0
+        };
+        let inner_w = panel_w.saturating_sub(pad * 2 + icon_offset).max(1);
         let title_font = FontStyle::H3;
         let body_font = FontStyle::Body;
         let body_role = if is_error {
@@ -781,7 +822,7 @@ impl ConversationWidget {
             c,
             palette,
             rect,
-            12,
+            10,
             Some(if is_error {
                 PaletteRole::ErrorBg
             } else {
@@ -789,15 +830,20 @@ impl ConversationWidget {
             }),
             Some(border),
         );
-        if is_loading {
-            paint_dot(
-                c,
-                palette,
-                Rect::new(panel_x + pad, panel_y + 22, 10, 10),
-                PaletteRole::Accent,
+        if let Some((icon, role)) = state_icon {
+            let irect = Rect::new(
+                panel_x + pad,
+                panel_y + 18 + (tfm.height - crate::layout::ICON_STATE).max(0) / 2,
+                crate::layout::ICON_STATE,
+                crate::layout::ICON_STATE,
             );
+            if let Some(image) =
+                crate::icons::icon_image(icon, role, palette.color(role), irect.width, irect.height)
+            {
+                paint_image(c, &irect, &image);
+            }
         }
-        let title_x = panel_x + if is_loading { pad + 18 } else { pad };
+        let title_x = panel_x + pad + icon_offset;
         let title_role = if is_error {
             PaletteRole::ErrorText
         } else {
@@ -816,14 +862,18 @@ impl ConversationWidget {
             }
             c.set_color(palette.color(body_role));
             c.set_font_spec(&body_spec);
-            c.draw_text(panel_x + pad, y + bfm.ascent, &line.plain_text());
+            c.draw_text(
+                panel_x + pad + icon_offset,
+                y + bfm.ascent,
+                &line.plain_text(),
+            );
             y += bfm.height;
         }
         if is_error {
             let label = "Retry";
             let tw = metrics.width(FontStyle::SmallBold, label);
             let bw = (tw + 24).min(panel_w.saturating_sub(pad * 2).max(1));
-            let bx = (panel_x + pad).clamp(0, (w - bw).max(0));
+            let bx = (panel_x + pad + icon_offset).clamp(0, (w - bw).max(0));
             let by = (panel_y + panel_h.saturating_sub(18 + button_h))
                 .max(panel_y + 4)
                 .min((h - button_h - 4).max(0));
@@ -931,9 +981,9 @@ impl ConversationWidget {
                         }
                         paint_line(c, palette, *x1, sy1, *x2, sy2, *role);
                     }
-                    Decor::Dot { .. } => {
+                    Decor::Dot { .. } | Decor::Icon { .. } => {
                         // Painted after the control hover tint so hover states
-                        // never cover status dots.
+                        // never cover status dots or icons.
                     }
                 }
             }
@@ -983,18 +1033,36 @@ impl ConversationWidget {
                     ctrl.rect.height,
                 );
                 if screen.bottom() > 0 && screen.y < viewport_bottom {
-                    fill_round_rect(c, palette, screen, 6, PaletteRole::ControlBgHover);
+                    fill_round_rect(c, palette, screen, 7, PaletteRole::ControlBgHover);
                 }
             }
 
-            // 3b. Decor dots stay above any hover tint.
+            // 3b. Decor dots/icons stay above any hover tint.
             for decor in &layout.decor {
-                if let Decor::Dot { rect, role } = decor {
-                    let screen = Rect::new(rect.x, oy + rect.y, rect.width, rect.height);
-                    if screen.bottom() <= 0 || screen.y >= viewport_bottom {
-                        continue;
+                match decor {
+                    Decor::Dot { rect, role } => {
+                        let screen = Rect::new(rect.x, oy + rect.y, rect.width, rect.height);
+                        if screen.bottom() <= 0 || screen.y >= viewport_bottom {
+                            continue;
+                        }
+                        paint_dot(c, palette, screen, *role);
                     }
-                    paint_dot(c, palette, screen, *role);
+                    Decor::Icon { rect, icon, role } => {
+                        let screen = Rect::new(rect.x, oy + rect.y, rect.width, rect.height);
+                        if screen.bottom() <= 0 || screen.y >= viewport_bottom {
+                            continue;
+                        }
+                        if let Some(image) = crate::icons::icon_image(
+                            *icon,
+                            *role,
+                            palette.color(*role),
+                            screen.width,
+                            screen.height,
+                        ) {
+                            paint_image(c, &screen, &image);
+                        }
+                    }
+                    _ => {}
                 }
             }
 
@@ -1009,12 +1077,28 @@ impl ConversationWidget {
                         continue;
                     }
                     if let Some(bg) = run.background {
-                        fill_rect(
-                            c,
-                            palette,
-                            Rect::new(run.x, line_y, run.width.max(2), line.height),
-                            bg,
-                        );
+                        if bg == PaletteRole::InlineCodeBg && line.height >= 8 {
+                            // Compact inline-code pill: cap at the mock's 15px
+                            // body-chip height (14px footer line chip) and let
+                            // the 11px mono run's glyph bearings supply the
+                            // slim horizontal inset (no extra width expansion).
+                            let chip_h = line.height.saturating_sub(2).clamp(4, 15);
+                            let chip_y = line_y + (line.height - chip_h).max(0) / 2;
+                            let chip = Rect::new(
+                                run.x,
+                                chip_y,
+                                run.width.max(2),
+                                chip_h,
+                            );
+                            fill_round_rect(c, palette, chip, 4, bg);
+                        } else {
+                            fill_rect(
+                                c,
+                                palette,
+                                Rect::new(run.x, line_y, run.width.max(2), line.height),
+                                bg,
+                            );
+                        }
                     }
                     c.set_color(palette.color(run.role));
                     let mut spec = run.font.font_spec(metrics.fonts());
@@ -1027,29 +1111,28 @@ impl ConversationWidget {
         }
     }
 
-    fn paint_overlays(&mut self, c: &mut Canvas, palette: &Palette, metrics: &mut CanvasMeasurer) {
-        let w = self.viewport_w.max(1);
-        let h = self.viewport_h.max(1);
+    fn paint_scrollbar(&mut self, c: &mut Canvas, palette: &Palette) {
         self.scrollbar_track = Rect::default();
         self.scrollbar_thumb = Rect::default();
-
         if let Some((track, thumb, _max_scroll)) = self.scroll_geometry() {
             self.scrollbar_track = track;
             self.scrollbar_thumb = thumb;
-            fill_round_rect(
-                c,
-                palette,
-                track,
-                SCROLLBAR_W / 2,
-                PaletteRole::ScrollbarTrack,
-            );
+            // Painted before the message cards and viewport-clipped so cards
+            // cover the thumb and it only peeks through gaps, like the mock.
+            // No continuous gutter/track pill is painted.
+            let visual = self.scrollbar_visual_rect(thumb);
             let thumb_role = if self.scrollbar_drag.is_some() || self.hover_scrollbar {
                 PaletteRole::ScrollbarThumbHover
             } else {
                 PaletteRole::ScrollbarThumb
             };
-            fill_round_rect(c, palette, thumb, SCROLLBAR_W / 2, thumb_role);
+            fill_round_rect(c, palette, visual, 2, thumb_role);
         }
+    }
+
+    fn paint_overlays(&mut self, c: &mut Canvas, palette: &Palette, metrics: &mut CanvasMeasurer) {
+        let w = self.viewport_w.max(1);
+        let h = self.viewport_h.max(1);
 
         if self
             .toast
@@ -1118,6 +1201,7 @@ impl SelfDrawn for ConversationWidget {
             self.sync_layout_with(&bridge, &mut metrics, self.viewport_w);
             self.clamp_scroll_and_follow();
             c.push_clip(0, 0, self.viewport_w, self.viewport_h);
+            self.paint_scrollbar(c, &palette);
             self.paint_messages(c, &palette, &mut metrics);
             c.pop_clip();
             self.paint_overlays(c, &palette, &mut metrics);
@@ -1228,6 +1312,13 @@ impl SelfDrawn for ConversationWidget {
         self.refresh_layout_for_input();
         self.clamp_scroll_and_follow();
 
+        // Visible controls win on shared pixels even when the larger
+        // invisible scrollbar hit strip extends under a card control.
+        if let Some((msg_id, kind)) = self.control_pick_at(x, y) {
+            self.handle_control(msg_id, kind);
+            return;
+        }
+
         if let Some((track, thumb, max_scroll)) = self.scroll_geometry()
             && track.contains(x, y)
         {
@@ -1320,13 +1411,15 @@ impl SelfDrawn for ConversationWidget {
             }
             return;
         }
-        // Hover targets for controls and scrollbar thumb.
+        // Hover targets for controls and scrollbar thumb; controls win when
+        // they overlap the scrollbar's invisible hit strip.
         let doc_y = y.saturating_add(self.scroll_y);
         self.hover_control = self.control_at(x, doc_y);
-        self.hover_scrollbar = self
-            .scroll_geometry()
-            .map(|(track, _, _)| track.contains(x, y))
-            .unwrap_or(false);
+        self.hover_scrollbar = self.hover_control.is_none()
+            && self
+                .scroll_geometry()
+                .map(|(track, _, _)| track.contains(x, y))
+                .unwrap_or(false);
     }
 
     fn on_mouse_leave(&mut self) {
@@ -1362,6 +1455,14 @@ mod tests {
     use crate::text::FixedMetrics;
     use opencode_kit::model::Message;
 
+    fn demo_seed(id: &str) -> SessionSeed {
+        crate::source::demo_sessions()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap_or_else(|| panic!("missing demo session {id}"))
+    }
+
     fn make_widget(messages: Vec<Message>) -> ConversationWidget {
         let bridge = ConversationBridge {
             doc: Some(Rc::new(RefCell::new(SessionDoc::from_messages(
@@ -1390,7 +1491,7 @@ mod tests {
             model: "m".into(),
             updated_label: "now".into(),
             updated_ms: 0,
-            messages: crate::source::demo_sessions().unwrap().remove(0).messages,
+            messages: demo_seed(crate::source::DEMO_RICH_SESSION_ID).messages,
             loaded: true,
             live: false,
             snapshots: None,
@@ -1527,7 +1628,7 @@ mod tests {
     #[test]
     fn draw_uses_theme_clip_round_rects_and_image_commands() {
         use rsfusion::canvas::DrawCommand;
-        let seed = crate::source::demo_sessions().unwrap().remove(0);
+        let seed = demo_seed(crate::source::DEMO_RICH_SESSION_ID);
         let mut widget = make_widget(seed.messages);
         widget.document.borrow_mut().view = ConversationViewState::Ready;
         let mut theme = rsfusion::theme::Theme::dark();
@@ -1559,11 +1660,16 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c, DrawCommand::RoundRect { fill: true, .. }))
         );
-        assert!(canvas.commands.iter().any(|c| matches!(
-            c,
-            DrawCommand::SetFont(font)
-                if font.family == "Theme UI" || font.family == "Theme Mono"
-        )));
+        let expected_ui_family = FontSet::from_theme(&theme)
+            .font_spec(FontStyle::Body)
+            .family;
+        assert!(
+            canvas.commands.iter().any(|c| matches!(
+                c,
+                DrawCommand::SetFont(font) if font.family == expected_ui_family
+            )),
+            "expected design UI font family {expected_ui_family:?} in canvas commands"
+        );
         // Scroll to the top so the fixture's user image attachment is visible;
         // the second draw reuses the layout cache but paints the image command.
         widget.follow_bottom = false;
@@ -1719,7 +1825,7 @@ mod tests {
     #[test]
     fn font_and_theme_change_invalidates_layout_cache_and_draw_uses_bridge_theme() {
         use rsfusion::canvas::DrawCommand;
-        let seed = crate::source::demo_sessions().unwrap().remove(0);
+        let seed = demo_seed(crate::source::DEMO_SESSION_ID);
         let mut widget = make_widget(seed.messages);
         widget.viewport_w = 900;
         widget.viewport_h = 700;
@@ -1730,11 +1836,14 @@ mod tests {
             widget.sync_layout_with(&bridge, &mut metrics, 640);
         }
         let old_fonts = widget.cache_fonts.clone().expect("font cache key");
-        // Change only font metrics in the bridge theme (same doc revision).
+        // Change font families/metrics in the bridge theme (same doc revision).
+        // The mono family always comes from the theme, and non-Linux UI keeps
+        // the theme UI family, so the layout font key must update.
         let new_theme = {
             let mut bridge = bridge_rc.borrow_mut();
             bridge.theme.ui_font.family = "Switched UI Font".into();
             bridge.theme.ui_font.size = 17;
+            bridge.theme.monospace_font.family = "Switched Mono".into();
             bridge.theme.monospace_font.size = 15;
             bridge.theme.clone()
         };
@@ -1745,17 +1854,232 @@ mod tests {
         }
         let new_fonts = widget.cache_fonts.clone().expect("updated font cache key");
         assert_ne!(old_fonts, new_fonts);
+        assert_eq!(new_fonts.mono_family, "Switched Mono");
+        assert_eq!(
+            FontSet::from_theme(&new_theme)
+                .font_spec(FontStyle::Code)
+                .family,
+            "Switched Mono"
+        );
 
         // Draw must use the bridge theme snapshot even when the canvas was
         // constructed with a different theme (single source for layout+hit).
+        let expected_ui_family = new_fonts.ui_family.clone();
         let canvas_theme = rsfusion::theme::Theme::light();
         let mut canvas = Canvas::with_theme(900, 700, canvas_theme);
         widget.draw(&mut canvas);
         assert!(canvas.commands.iter().any(|cmd| matches!(
             cmd,
-            DrawCommand::SetFont(font) if font.family == "Switched UI Font"
+            DrawCommand::SetFont(font) if font.family == expected_ui_family
         )));
         let _ = new_theme;
+    }
+
+    #[test]
+    fn scrollbar_thumb_is_slim_and_painted_behind_card_panels() {
+        use rsfusion::canvas::DrawCommand;
+        let seed = demo_seed(crate::source::DEMO_SESSION_ID);
+        let mut widget = make_widget(seed.messages);
+        let theme = widget.document.borrow().theme.clone();
+        let palette = widget.document.borrow().palette;
+        widget.viewport_w = 900;
+        widget.viewport_h = 360;
+        let mut canvas = Canvas::with_theme(900, 360, theme);
+        widget.draw(&mut canvas);
+
+        let (track, thumb, _) = widget.scroll_geometry().expect("scrollbar geometry");
+        assert_eq!(widget.scrollbar_track, track);
+        assert_eq!(widget.scrollbar_thumb, thumb);
+        let visual = widget.scrollbar_visual_rect(thumb);
+        assert_eq!(visual.width, 4, "thumb should be a 4px pill");
+        assert!(
+            visual.right() < 900 - crate::layout::CARD_MARGIN,
+            "thumb should sit at the card's right edge so cards cover it, got {visual:?}"
+        );
+        assert!(
+            track.width >= visual.width * 2,
+            "invisible drag target should stay generous"
+        );
+
+        let thumb_color = palette.color(PaletteRole::ScrollbarThumb);
+        let bar_idx = canvas
+            .commands
+            .iter()
+            .position(|cmd| {
+                matches!(
+                    cmd,
+                    DrawCommand::RoundRect {
+                        x,
+                        y,
+                        w,
+                        h,
+                        radius,
+                        fill: true,
+                    } if *x == visual.x
+                        && *y == visual.y
+                        && *w == visual.width
+                        && *h == visual.height
+                        && *radius == 2
+                )
+            })
+            .expect("slim rounded thumb command");
+        let last_fill = canvas.commands[..bar_idx]
+            .iter()
+            .rev()
+            .find_map(|cmd| match cmd {
+                DrawCommand::SetFill(color) => Some(*color),
+                _ => None,
+            });
+        assert_eq!(last_fill, Some(thumb_color));
+
+        // The first full-width card panel paints after (over) the thumb.
+        let card_idx = canvas
+            .commands
+            .iter()
+            .enumerate()
+            .skip(bar_idx + 1)
+            .find_map(|(idx, cmd)| match cmd {
+                DrawCommand::RoundRect { w, fill: true, .. } if *w > 100 => Some(idx),
+                _ => None,
+            })
+            .expect("message card should paint after scrollbar");
+        assert!(bar_idx < card_idx);
+        let track_color = palette.color(PaletteRole::ScrollbarTrack);
+        assert!(
+            !canvas
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, DrawCommand::SetFill(c) if *c == track_color)),
+            "no continuous track/gutter pill should be painted"
+        );
+    }
+
+    #[test]
+    fn scrollbar_hit_strip_yields_to_controls_and_keeps_exposed_slivers_draggable() {
+        let seed = demo_seed(crate::source::DEMO_SESSION_ID);
+        let mut widget = make_widget(seed.messages);
+        widget.viewport_w = 900;
+        widget.viewport_h = 360;
+        let bridge_rc = Rc::clone(&widget.document);
+        {
+            let bridge = bridge_rc.borrow();
+            let mut metrics = CanvasMeasurer::from_theme(&bridge.theme);
+            widget.sync_layout_with(&bridge, &mut metrics, 900);
+        }
+        widget.follow_bottom = false;
+        widget.scroll_y = 0;
+        widget.clamp_scroll_and_follow();
+        let (track, thumb, _) = widget.scroll_geometry().expect("scrollbar");
+        let visual = widget.scrollbar_visual_rect(thumb);
+
+        // The user card's Edit button overlaps the invisible hit strip.
+        let user_msg = widget
+            .messages
+            .iter()
+            .find(|m| m.id == "msg_demo_user3")
+            .expect("user message");
+        let edit = user_msg
+            .layout
+            .controls
+            .iter()
+            .find(|c| matches!(c.kind, ControlKind::EditPrompt { .. }))
+            .expect("edit control");
+        let overlap_x0 = edit.rect.x.max(track.x);
+        let overlap_x1 = edit.rect.right().min(track.right());
+        assert!(
+            overlap_x0 < overlap_x1,
+            "test expects Edit control {:?} to overlap hit track {:?}",
+            edit.rect,
+            track
+        );
+        let px = overlap_x0 + (overlap_x1 - overlap_x0) / 2;
+        let py = user_msg.top - widget.scroll_y + edit.rect.y + edit.rect.height / 2;
+        assert!(track.contains(px, py));
+        widget.on_mouse_move(px, py);
+        assert!(widget.hover_control.is_some());
+        assert!(!widget.hover_scrollbar, "control should win hover too");
+        widget.on_mouse_down(px, py);
+        assert!(
+            widget.scrollbar_drag.is_none(),
+            "invisible scrollbar strip must not steal clicks from Edit"
+        );
+        assert_eq!(widget.scroll_y, 0);
+        assert!(
+            widget
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Loaded prompt")),
+            "Edit action should have fired"
+        );
+        widget.on_mouse_up(px, py);
+
+        // An exposed thumb sliver in the gap between cards remains draggable.
+        let notice = widget
+            .messages
+            .iter()
+            .find(|m| m.id == "msg_demo_ready")
+            .expect("notice");
+        let gap_y = notice.top + notice.height + MESSAGE_GAP / 2;
+        let sliver_x = visual.x + visual.width / 2;
+        assert!(track.contains(sliver_x, gap_y));
+        assert!(thumb.contains(sliver_x, gap_y));
+        assert!(widget.control_pick_at(sliver_x, gap_y).is_none());
+        widget.on_mouse_down(sliver_x, gap_y);
+        assert!(
+            widget.scrollbar_drag.is_some(),
+            "exposed thumb sliver should remain draggable"
+        );
+        widget.on_mouse_up(sliver_x, gap_y);
+    }
+
+    #[test]
+    fn inline_code_chips_use_compact_11px_geometry() {
+        use opencode_kit::model::{Assistant, Part, ProseText};
+        use rsfusion::canvas::DrawCommand;
+        let messages = vec![Message::Assistant(Assistant {
+            id: "chips".into(),
+            parts: vec![Part::Text {
+                text: ProseText::live("Run `mpsc` and `Ctrl/Cmd+C` now.".into()),
+            }]
+            .into(),
+            ..Default::default()
+        })];
+        let mut widget = make_widget(messages);
+        let theme = widget.document.borrow().theme.clone();
+        let mut canvas = Canvas::with_theme(900, 300, theme);
+        widget.draw(&mut canvas);
+        let run = widget.messages[0]
+            .layout
+            .lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .find(|r| r.text == "mpsc" && r.background == Some(PaletteRole::InlineCodeBg))
+            .expect("inline code run");
+        assert_eq!(run.font, FontStyle::Code);
+        assert_eq!(
+            run.font.size(&FontSet::default()),
+            11,
+            "inline chips should use the compact 11px mono code style"
+        );
+        let chips: Vec<(i32, i32)> = canvas
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::RoundRect {
+                    w,
+                    h,
+                    radius: 4,
+                    fill: true,
+                    ..
+                } => Some((*w, *h)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(chips.len(), 2, "expected two inline-code chip pills");
+        assert!(
+            chips.iter().all(|(_, h)| *h == 15),
+            "body inline-code chips should be 15px tall, got {chips:?}"
+        );
     }
 
     #[test]
@@ -1838,7 +2162,7 @@ mod tests {
 
     #[test]
     fn follow_state_is_reported_and_jump_to_latest_request_scrolls_to_bottom() {
-        let seed = crate::source::demo_sessions().unwrap().remove(0);
+        let seed = demo_seed(crate::source::DEMO_SESSION_ID);
         let mut widget = make_widget(seed.messages);
         let (tx, rx) = rsfusion::mpsc::channel::<WidgetAction>();
         widget.document.borrow_mut().actions = Some(tx);
@@ -1925,7 +2249,7 @@ mod tests {
     #[test]
     fn toast_expires_by_time_and_hover_tint_stays_under_decor_dots() {
         use rsfusion::canvas::DrawCommand;
-        let seed = crate::source::demo_sessions().unwrap().remove(0);
+        let seed = demo_seed(crate::source::DEMO_SESSION_ID);
         let mut widget = make_widget(seed.messages);
         widget.viewport_w = 900;
         widget.viewport_h = 1200;
@@ -1971,10 +2295,13 @@ mod tests {
             .iter()
             .position(|cmd| matches!(cmd, DrawCommand::SetFill(c) if *c == hover_color));
         let hover_idx = hover_idx.expect("hover tint command");
-        let dot_after = c3.commands[hover_idx + 1..]
+        let icon_after = c3.commands[hover_idx + 1..]
             .iter()
-            .any(|cmd| matches!(cmd, DrawCommand::Ellipse { fill: true, .. }));
-        assert!(dot_after, "decor dots should paint after the hover tint");
+            .any(|cmd| matches!(cmd, DrawCommand::Image { .. }));
+        assert!(
+            icon_after,
+            "icons should paint after the hover tint so hover states never cover them"
+        );
     }
 
     #[test]
@@ -2037,7 +2364,7 @@ mod tests {
 
     #[test]
     fn transition_from_ready_to_non_ready_state_resets_detached_follow_state() {
-        let seed = crate::source::demo_sessions().unwrap().remove(0);
+        let seed = demo_seed(crate::source::DEMO_SESSION_ID);
         let mut widget = make_widget(seed.messages);
         let (tx, rx) = rsfusion::mpsc::channel::<WidgetAction>();
         widget.document.borrow_mut().actions = Some(tx);
@@ -2077,5 +2404,71 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn draw_paints_tinted_icon_images_and_changes_with_theme() {
+        use opencode_kit::model::{Notice, NoticeKind, ProseText};
+        use rsfusion::canvas::DrawCommand;
+        let messages = vec![
+            Message::Notice(Notice {
+                id: "ready".into(),
+                kind: NoticeKind::Text("Everything is ready for review.".into()),
+            }),
+            Message::User {
+                id: "u".into(),
+                text: ProseText::live("Test test".into()),
+            },
+        ];
+        let mut widget = make_widget(messages);
+        widget.viewport_w = 700;
+        widget.viewport_h = 420;
+        let light = rsfusion::theme::Theme::light();
+        {
+            let mut bridge = widget.document.borrow_mut();
+            bridge.theme = light.clone();
+            bridge.palette = crate::theme::Palette::from_rsfusion(
+                &light.palette,
+                crate::theme::ThemeMode::Light,
+            );
+        }
+        let mut c = Canvas::with_theme(700, 420, light);
+        widget.draw(&mut c);
+        let light_icons: Vec<Vec<u8>> = c
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Image { image, .. } => Some(image.rgba().to_vec()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            light_icons.len() >= 3,
+            "expected check-circle + copy/edit icon images, got {}",
+            light_icons.len()
+        );
+
+        let dark = rsfusion::theme::Theme::dark();
+        {
+            let mut bridge = widget.document.borrow_mut();
+            bridge.theme = dark.clone();
+            bridge.palette =
+                crate::theme::Palette::from_rsfusion(&dark.palette, crate::theme::ThemeMode::Dark);
+        }
+        let mut c2 = Canvas::with_theme(700, 420, dark);
+        widget.draw(&mut c2);
+        let dark_icons: Vec<Vec<u8>> = c2
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                DrawCommand::Image { image, .. } => Some(image.rgba().to_vec()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dark_icons.len(), light_icons.len());
+        assert_ne!(
+            dark_icons, light_icons,
+            "tinted icon bitmaps should rebuild with theme colors"
+        );
     }
 }
