@@ -6,6 +6,7 @@ pub mod icons;
 pub mod image;
 pub mod layout;
 pub mod markdown;
+pub mod model_wizard;
 pub mod paint;
 pub mod source;
 pub mod state;

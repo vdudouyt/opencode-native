@@ -20,11 +20,17 @@
             </VStack>
             <VStack spacing="6" hstretch="true" vstretch="true">
                 <HStack spacing="8">
+                    <Spacer width="4"/>
                     <VStack spacing="2" hstretch="true">
                         <Text bgcolor="{{ bg_color }}" fgcolor="{{ fg_color }}">{{ session_title }}</Text>
-                        <Text bgcolor="{{ bg_color }}" fgcolor="{{ muted_color }}">{{ session_subtitle }}</Text>
+                        <HStack spacing="4">
+                            <Text bgcolor="{{ bg_color }}" fgcolor="{{ muted_color }}">{{ session_subtitle_prefix }}</Text>
+                            <Hyperlink if="show_model_link" href="#" onclick="#open_model_wizard" fgcolor="{{ accent_color }}">{{ session_model }}</Hyperlink>
+                            <Spacer/>
+                        </HStack>
                     </VStack>
                     <Text bgcolor="{{ bg_color }}" fgcolor="{{ accent_color }}">{{ session_status }}</Text>
+                    <Spacer width="4"/>
                 </HStack>
                 <HLine/>
                 <crate::widget::ConversationWidget document="{{ document }}" onaction="#on_widget_action" hstretch="true" vstretch="true"/>

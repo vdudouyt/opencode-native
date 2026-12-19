@@ -1,0 +1,109 @@
+<Dialog title="Model" width="560" height="460" minwidth="460" minheight="360">
+    <VStack spacing="8" hstretch="true" vstretch="true">
+        <Text>{{ heading }}</Text>
+        <Text if="has_notice" fgcolor="{{ muted_color }}">{{ notice_text }}</Text>
+        <Text if="has_error" fgcolor="{{ error_color }}">{{ error_text }}</Text>
+
+        <VStack if="page_select" spacing="6" hstretch="true" vstretch="true">
+            <Text fgcolor="{{ muted_color }}">{{ select_help }}</Text>
+            <Table model="model_rows" selection="model_selection" header="true" showgrid="false" rowheight="26" hstretch="true" vstretch="true">
+                <Column name="Model" weight="4"/>
+                <Column name="Provider" weight="2"/>
+            </Table>
+            <Text if="models_empty">No connected models available.</Text>
+            <HStack spacing="8">
+                <Button onclick="#model_ok" default="true">OK</Button>
+                <Button onclick="#add_model">Add Model…</Button>
+                <Spacer/>
+                <Button onclick="#cancel">Cancel</Button>
+            </HStack>
+        </VStack>
+
+        <VStack if="page_variant" spacing="6" hstretch="true" vstretch="true">
+            <Text fgcolor="{{ muted_color }}">{{ variant_help }}</Text>
+            <Table model="variant_rows" selection="variant_selection" header="false" showgrid="false" rowheight="26" hstretch="true" vstretch="true">
+                <Column name="Variant" weight="1"/>
+            </Table>
+            <HStack spacing="8">
+                <Button onclick="#variant_ok" default="true">OK</Button>
+                <Button onclick="#variant_back">Back</Button>
+                <Spacer/>
+                <Button onclick="#cancel">Cancel</Button>
+            </HStack>
+        </VStack>
+
+        <VStack if="page_provider" spacing="6" hstretch="true" vstretch="true">
+            <Text fgcolor="{{ muted_color }}">{{ step_help }}</Text>
+            <Table model="provider_rows" selection="provider_selection" header="true" showgrid="false" rowheight="26" hstretch="true" vstretch="true">
+                <Column name="Provider" weight="1"/>
+            </Table>
+            <HStack spacing="8">
+                <Button onclick="#wizard_previous">Previous</Button>
+                <Button onclick="#wizard_next" default="true">Next</Button>
+                <Spacer/>
+                <Button onclick="#cancel">Cancel</Button>
+            </HStack>
+        </VStack>
+
+        <VStack if="page_method" spacing="6" hstretch="true" vstretch="true">
+            <Text fgcolor="{{ muted_color }}">{{ step_help }}</Text>
+            <Table model="method_rows" selection="method_selection" header="true" showgrid="false" rowheight="26" hstretch="true" vstretch="true">
+                <Column name="Method" weight="1"/>
+            </Table>
+            <HStack spacing="8">
+                <Button onclick="#wizard_previous">Previous</Button>
+                <Button onclick="#wizard_next" default="true">Next</Button>
+                <Spacer/>
+                <Button onclick="#cancel">Cancel</Button>
+            </HStack>
+        </VStack>
+
+        <VStack if="page_form" spacing="6" hstretch="true" vstretch="true">
+            <Text>{{ form_title }}</Text>
+            <Text if="form_has_description" fgcolor="{{ muted_color }}">{{ form_description }}</Text>
+            <TextField if="form_is_text" model="form_text" placeholder="{{ form_placeholder }}"/>
+            <Table if="form_is_choice" model="form_choices_rows" selection="form_choice_selection" header="false" showgrid="false" rowheight="26" hstretch="true" vstretch="true">
+                <Column name="Option" weight="1"/>
+            </Table>
+            <TextField if="form_show_custom" model="form_custom" placeholder="Custom value"/>
+            <Spacer/>
+            <HStack spacing="8">
+                <Button onclick="#wizard_previous">Previous</Button>
+                <Button onclick="#wizard_next" default="true">Next</Button>
+                <Spacer/>
+                <Button onclick="#cancel">Cancel</Button>
+            </HStack>
+        </VStack>
+
+        <VStack if="page_key" spacing="6" hstretch="true" vstretch="true">
+            <Text fgcolor="{{ muted_color }}">{{ key_help }}</Text>
+            <TextField model="key_input" placeholder="API key"/>
+            <Spacer/>
+            <HStack spacing="8">
+                <Button onclick="#wizard_previous">Previous</Button>
+                <Button onclick="#wizard_next" default="true">Next</Button>
+                <Spacer/>
+                <Button onclick="#cancel">Cancel</Button>
+            </HStack>
+        </VStack>
+
+        <VStack if="page_auth" spacing="6" hstretch="true" vstretch="true">
+            <Text>{{ auth_title }}</Text>
+            <Text fgcolor="{{ muted_color }}">{{ auth_message }}</Text>
+            <TextField if="auth_has_url" model="auth_url"/>
+            <HStack if="auth_has_url" spacing="8">
+                <Button onclick="#open_auth_url">Open Link</Button>
+            </HStack>
+            <Text if="auth_has_output" fgcolor="{{ muted_color }}">{{ auth_output }}</Text>
+            <TextField if="auth_has_input" model="auth_input" placeholder="Code or redirect URL"/>
+            <Spacer/>
+            <HStack spacing="8">
+                <Button onclick="#wizard_previous">Previous</Button>
+                <Button if="auth_has_input" onclick="#wizard_next" default="true">Next</Button>
+                <Spacer/>
+                <Button onclick="#cancel">Cancel</Button>
+            </HStack>
+        </VStack>
+    </VStack>
+    <mpsc name="inbox" onmessage="#on_wizard_event"/>
+</Dialog>

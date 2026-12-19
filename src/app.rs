@@ -9,6 +9,7 @@ use rsfusion::menu::MenuContext;
 use rsfusion::mpsc::Receiver;
 use rsfusion::types::Color;
 
+use crate::model_wizard::ModelWizardDialog;
 use crate::source::{self, DEMO_SESSION_ID, SourceHandle};
 use crate::state::{
     MessageSnapshots, ProjectSeed, SessionDoc, SessionEntry, SessionSeed, SourceCommand,
@@ -130,7 +131,9 @@ pub struct App {
     sidebar_empty_text: Scalar<String>,
     show_jump_latest: Scalar<bool>,
     session_title: Scalar<String>,
-    session_subtitle: Scalar<String>,
+    session_subtitle_prefix: Scalar<String>,
+    session_model: Scalar<String>,
+    show_model_link: Scalar<bool>,
     session_status: Scalar<String>,
     source_badge: Scalar<String>,
     status_line: Scalar<String>,
@@ -202,7 +205,9 @@ impl App {
             sidebar_empty_text: Scalar::new(String::new()),
             show_jump_latest: Scalar::new(false),
             session_title: Scalar::new("OpenCode Native".into()),
-            session_subtitle: Scalar::new("Starting…".into()),
+            session_subtitle_prefix: Scalar::new("Starting…".into()),
+            session_model: Scalar::new(String::new()),
+            show_model_link: Scalar::new(false),
             session_status: Scalar::new("—".into()),
             source_badge: Scalar::new(mode.label()),
             status_line: Scalar::new("Starting data source…".into()),
@@ -779,6 +784,53 @@ impl App {
         let _ = self.create_project_from_path(&directory);
     }
 
+    fn open_model_wizard(&mut self) {
+        let Some(entry) = self.selected_entry() else {
+            self.set_status("Select a session first.");
+            self.sync_view_and_header();
+            return;
+        };
+        let session_id = entry.id.clone();
+        let current_model = entry.model.clone();
+        let directory = if entry.directory.trim().is_empty() {
+            self.project_directory(&entry.project).unwrap_or_default()
+        } else {
+            entry.directory.clone()
+        };
+        let directory = (!directory.trim().is_empty()).then_some(directory);
+        let mode = self.mode.clone();
+        let muted = self.palette.shell().muted;
+        let Some(dialog) = rsfusion::run_dialog(ModelWizardDialog::new(
+            mode,
+            directory,
+            session_id.clone(),
+            current_model,
+            muted,
+        )) else {
+            self.sync_view_and_header();
+            return;
+        };
+        let Some(choice) = dialog.result() else {
+            self.sync_view_and_header();
+            return;
+        };
+        if let Some(entry) = self.sessions.iter_mut().find(|session| session.id == session_id) {
+            entry.model = if choice.display.trim().is_empty() {
+                "Default model".into()
+            } else {
+                choice.display.clone()
+            };
+        }
+        let status = if choice.variant.trim().is_empty() {
+            format!("Model switched to {}", choice.display)
+        } else {
+            format!("Model switched to {} ({})", choice.display, choice.variant)
+        };
+        self.rebuild_sidebar();
+        self.set_status(status);
+        self.sync_view_and_header();
+    }
+
     /// Properly stop/cancel an active generation before switching to a newly
     /// created session. Late completion/cancel-failure events for the replaced
     /// session are suppressed instead of overwriting the new session's status.
@@ -1039,12 +1091,19 @@ impl App {
 
         if let Some(s) = &selected_info {
             self.session_title.set(s.title.clone());
-            let subtitle = if s.directory.is_empty() {
-                format!("{} · {}", s.project, s.model)
+            let label = if s.directory.is_empty() {
+                s.project.clone()
             } else {
-                format!("{} · {} · {}", s.project, s.directory, s.model)
+                format!("{} · {}", s.project, s.directory)
             };
-            self.session_subtitle.set(subtitle);
+            let show_model_link = !s.model.trim().is_empty();
+            self.session_subtitle_prefix.set(if show_model_link {
+                format!("{label} ·")
+            } else {
+                label
+            });
+            self.session_model.set(s.model.clone());
+            self.show_model_link.set(show_model_link);
             let status = if generating_here {
                 if self.generation.as_ref().is_some_and(|g| g.live) {
                     if self.generation.as_ref().is_some_and(|g| !g.accepted) {
@@ -1069,8 +1128,10 @@ impl App {
             self.session_status.set(status);
         } else {
             self.session_title.set("No session selected".into());
-            self.session_subtitle
+            self.session_subtitle_prefix
                 .set("Use the sidebar to choose a conversation".into());
+            self.session_model.set(String::new());
+            self.show_model_link.set(false);
             self.session_status.set("—".into());
         }
 
@@ -3021,6 +3082,36 @@ mod tests {
         });
         assert_eq!(app.composer.get(), "edited prompt");
         assert!(app.status_line.get().contains("press Send"));
+    }
+
+    #[test]
+    fn header_exposes_model_as_hyperlink_and_hides_link_without_selection() {
+        let (app, _rx) = demo_app_with_channel();
+        assert!(*app.show_model_link.get());
+        assert!(!app.session_model.get().trim().is_empty());
+        assert!(app.session_subtitle_prefix.get().contains('·'));
+
+        let mut view = IntoView::into_view(app);
+        {
+            let tree = view.view();
+            let links: Vec<_> = tree
+                .all_nodes()
+                .into_iter()
+                .filter(|id| tree.node(*id).kind == WidgetKind::Hyperlink)
+                .collect();
+            assert_eq!(links.len(), 1);
+            assert!(tree.node(links[0]).callback.is_some());
+        }
+
+        let mut app: App = <App as IntoView>::take_state(view).expect("state");
+        app.selected = None;
+        app.sync_view_and_header();
+        assert!(!*app.show_model_link.get());
+        assert_eq!(
+            app.session_subtitle_prefix.get(),
+            "Use the sidebar to choose a conversation"
+        );
+        assert!(app.session_model.get().is_empty());
     }
 
     #[test]

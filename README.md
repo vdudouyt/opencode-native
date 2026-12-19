@@ -70,6 +70,17 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
   create/delete/project operations run on the source worker and reconcile on
   success without blocking the UI or corrupting state on failure (empty live
   workspaces require selecting/creating a project first).
+- The selected session's **model name** in the header subtitle is an RSFusion
+  `Hyperlink` that opens a modal model dialog. Already-connected models are
+  listed first (OpenCode Go, OpenCode, then the rest), marked with the current
+  model, and applied with **OK / Cancel**; models with variants prompt for a
+  variant with **OK / Back / Cancel**. **Add Model…** opens a traditional
+  **Next / Previous / Cancel** wizard driven by `/api/integration`: provider,
+  sign-in method, form fields (one field per page), API key, OAuth browser/code
+  polling, command, or external login. Catalog refresh and model switching
+  (`POST /api/session/{id}/model`) run on a small worker; successful adds
+  return to the connected-model list with the newly available model selected.
+  Demo mode provides fixture providers/models, including adding OpenCode Go.
 - Conversation: mouse wheel / Up / Down / PgUp / PgDn / Home / End scroll (when
   the conversation widget is focused); the view follows new messages at the
   bottom unless you scroll away. When detached, the widget emits
@@ -93,8 +104,10 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
 
 | File | Responsibility |
 |---|---|
-| `views/mainwindow.xml` | RSFusion XML shell: window outer margin, `Splitter`, project/session `Table`s with `contextmenu="project_menu"` / `contextmenu="session_menu"`, root-level `<ContextMenu>` definitions (Create project always; Create session always + Delete session `context="row"`), search `TextField`, empty-search hint, session header, `TextArea` composer with nested Enter `<Shortcut onpressed="#send"/>`, conditional native **↓ Jump to latest** row outside the canvas, `ConversationWidget` bound with `onaction="#on_widget_action"`, Send/Cancel/Refresh buttons, root-level F5 shortcut only, worker inbox mpsc wiring. |
-| `src/app.rs` | `App` view controller. `prepare` reads `theme::current()`, `apply_resolved_theme` maps OS palette/fonts into app state; explicit `ProjectSeed` list (zero-session projects persist through rebuilds), sidebar projection, send/cancel/refresh, worker lifecycle, recoverable load errors, source event handling, typed `on_widget_action` event handler (EditPrompt, Reload, FollowBottomChanged/Jump row), and `MenuContext` handlers for create/delete session and create project (pure `project_seed_from_directory` helper plus safe native directory-picker cancellation). |
+| `views/mainwindow.xml` | RSFusion XML shell: window outer margin, `Splitter`, project/session `Table`s with `contextmenu="project_menu"` / `contextmenu="session_menu"`, root-level `<ContextMenu>` definitions (Create project always; Create session always + Delete session `context="row"`), search `TextField`, empty-search hint, session header with model-name `<Hyperlink onclick="#open_model_wizard">`, `TextArea` composer with nested Enter `<Shortcut onpressed="#send"/>`, conditional native **↓ Jump to latest** row outside the canvas, `ConversationWidget` bound with `onaction="#on_widget_action"`, Send/Cancel/Refresh buttons, root-level F5 shortcut only, worker inbox mpsc wiring. |
+| `views/model_wizard.xml` | Modal `Dialog` with connected-model selection (**OK / Cancel** + **Add Model…**), variant selection, and Add Model wizard pages using **Next / Previous / Cancel** for provider, method, one-field-per-page forms, API key, and OAuth/command sign-in. |
+| `src/model_wizard.rs` | `ModelWizardDialog` controller and dedicated worker: fetches `/api/provider`, `/api/model`, `/api/integration`, parses OpenCode/Kimi/GLM/free/paid catalogs sorted with OpenCode Go first, runs API-key/key, OAuth browser/code polling, command, external, and form-field sign-in flows with Previous/Cancel cleanup, refreshes catalogs after connecting, and applies the selected model through `Server::switch_model`; demo mode swaps in fixture providers/models. |
+| `src/app.rs` | `App` view controller. `prepare` reads `theme::current()`, `apply_resolved_theme` maps OS palette/fonts into app state; explicit `ProjectSeed` list (zero-session projects persist through rebuilds), sidebar projection, send/cancel/refresh, worker lifecycle, recoverable load errors, source event handling, typed `on_widget_action` event handler (EditPrompt, Reload, FollowBottomChanged/Jump row), `MenuContext` handlers for create/delete session and create project (pure `project_seed_from_directory` helper plus safe native directory-picker cancellation), and the model-wizard launcher applying the returned selection to the selected session header. |
 | `src/state.rs` | Presentation layer around opencode-kit's canonical `Message` values (stored in a plain `Vec` to avoid mutating `Transcript::messages` directly and staling its private incremental index). `SessionDoc` caches per-message version stamps plus receive-time signatures and user attachment snapshots (`MessageSnapshots`), so replacements never recompute old hashes or reread overwritten globals. Defines `ProjectSeed`, `SourceEvent`/`SourceMessage`/`SourceCommand`/`WidgetAction`, redacted URL origins. |
 | `src/source.rs` | Worker-thread data sources. Demo parses fixture JSON with `opencode_kit::model::parse_wire_page` and schedules streaming deltas for any session id. Live uses `opencode_kit::client::{Server, Prompt}` with bounded-timeout requests, worker-side page snapshot/digest work, generation-tagged events with pre-send cancellation checks, inline message reads, polling, delayed post-cancel refresh, live project listing plus `create_session` / `delete_session` / `open_project` commands (refreshing project and session lists, emitting succeeded/failed events), and a `SourceHandle` with a short cooperative shutdown/join bound. |
 | `assets/*.json` | Demo conversation pages in OpenCode wire format. `demo_mock.json` is the clean default transcript: success notice card, `Test test` user card, collapsed `read_file src/transcript.rs` tool row, and streaming `Demo reply` assistant card. `demo_conversation.json` backs the separate sidebar session **Rich transcript fixtures**, preserving compaction, user Markdown + PNG attachment, reasoning/Markdown/code/diff/tool calls, shell note, notices, and error/retry fixtures. |
@@ -339,7 +352,7 @@ decode PNG attachments into RSFusion's `RgbaImage`.
 
 ## Tests
 
-`cargo test` covers 155 headless tests, including targeted regressions for this pass:
+`cargo test` covers 160 headless tests, including targeted regressions for this pass:
 - text wrapping, long unbreakable words, UTF-8/emoji boundaries, code wrapping,
   char hit mapping, ellipsis;
 - markdown parsing (fences/unclosed fences, headings, lists, quotes, inline
@@ -411,7 +424,12 @@ decode PNG attachments into RSFusion's `RgbaImage`.
   `project_seed_from_directory` helper, zero-session project persistence and
   creation of a session inside it, dialog cancellation no-op, live command and
   failure reconciliation, missing-source no-ops, and mock HTTP server worker
-  tests for create/delete session and open-project commands.
+  tests for create/delete session and open-project commands;
+- model wizard: header model-name hyperlink callback, OpenCode Go first sorting
+  and current-model marker, variant selection and `POST /api/session/{id}/model`
+  switching, Add Model API-key connect + catalog refresh + automatic selection of
+  the newly connected model, one-field-per-page provider form plus OAuth pending
+  → complete polling, and cancellation/error paths against mock HTTP servers.
 
 `cargo clippy --all-targets` is clean for this crate (the only warning is the
 upstream `net-trust` deprecated `rustls::crypto::ring::default_provider` call).
