@@ -57,6 +57,6 @@
     </ContextMenu>
     <ContextMenu id="session_menu">
         <MenuItem label="Create session" onpressed="#create_session"/>
-        <MenuItem label="Delete session" onpressed="#delete_session" when="row"/>
+        <MenuItem label="Delete session" onpressed="#delete_session" context="row"/>
     </ContextMenu>
 </MainWindow>
