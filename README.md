@@ -47,10 +47,12 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
 ### Controls
 
 - **Send** / **Cancel** buttons submit or stop generation. The composer is a
-  native multiline `TextArea`; global Enter/Escape shortcuts were removed
-  because a global Enter shortcut did not fire inside the native `TextArea` and
-  a global Escape stole Escape from the focused conversation. Empty or
-  whitespace-only input is rejected.
+  native multiline `TextArea` with a focus-scoped child
+  `<Shortcut key="Enter" onpressed="#send"/>`: plain Enter submits through
+  `App::send`, Shift+Enter remains a native newline, and Enter in the session
+  search field does nothing. Root-level shortcuts remain F5-only (no global
+  Enter/Escape). Empty or whitespace-only Enter still reports the existing
+  no-op status without clearing the composer.
 - **F5** or **Refresh** reloads the data source. **Retry** on an error state
   refreshes and can respawn a missing/dead worker.
 - Sidebar: filter projects (`All projects` + one row per project), search
@@ -76,8 +78,9 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
   the binding so the native shell shows/hides a real **↓ Jump to latest** button
   row outside the canvas (never overlapping content/controls or clipping a strip
   into the conversation); the scrollbar is draggable. Footer status is capped to 48 chars with an ellipsis
-  and paired with a short shortcut hint so F5/loading/error states stay within
-  the 920 px minimum width.
+  and paired with a short `Enter sends · Shift+Enter adds a line · F5` hint so
+  F5/loading/error states and the composer placeholder stay within the 920 px
+  minimum width.
 - Click **Reasoning**, a tool card, or a shell note to fold/expand it. Click
   **Copy** on code blocks, tool input/output, user messages, or errors to copy
   with the native clipboard. Drag inside message text to select (cross-line
@@ -91,7 +94,7 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
 
 | File | Responsibility |
 |---|---|
-| `views/app.xml` | RSFusion XML shell: window outer margin, `Splitter`, project/session `Table`s with `contextmenu="project_menu"` / `contextmenu="session_menu"`, root-level `<ContextMenu>` definitions (Create project always; Create session always + Delete session `when="row"`), search `TextField`, empty-search hint, session header, `TextArea` composer, conditional native **↓ Jump to latest** row outside the canvas, `ConversationWidget` bound with `onaction="#on_widget_action"`, Send/Cancel/Refresh buttons, F5 shortcut, worker inbox mpsc wiring. |
+| `views/app.xml` | RSFusion XML shell: window outer margin, `Splitter`, project/session `Table`s with `contextmenu="project_menu"` / `contextmenu="session_menu"`, root-level `<ContextMenu>` definitions (Create project always; Create session always + Delete session `when="row"`), search `TextField`, empty-search hint, session header, `TextArea` composer with nested Enter `<Shortcut onpressed="#send"/>`, conditional native **↓ Jump to latest** row outside the canvas, `ConversationWidget` bound with `onaction="#on_widget_action"`, Send/Cancel/Refresh buttons, root-level F5 shortcut only, worker inbox mpsc wiring. |
 | `src/app.rs` | `App` view controller. `prepare` reads `theme::current()`, `apply_resolved_theme` maps OS palette/fonts into app state; explicit `ProjectSeed` list (zero-session projects persist through rebuilds), sidebar projection, send/cancel/refresh, worker lifecycle, recoverable load errors, source event handling, typed `on_widget_action` event handler (EditPrompt, Reload, FollowBottomChanged/Jump row), and `MenuContext` handlers for create/delete session and create project (pure `project_seed_from_directory` helper plus safe native directory-picker cancellation). |
 | `src/state.rs` | Presentation layer around opencode-kit's canonical `Message` values (stored in a plain `Vec` to avoid mutating `Transcript::messages` directly and staling its private incremental index). `SessionDoc` caches per-message version stamps plus receive-time signatures and user attachment snapshots (`MessageSnapshots`), so replacements never recompute old hashes or reread overwritten globals. Defines `ProjectSeed`, `SourceEvent`/`SourceMessage`/`SourceCommand`/`WidgetAction`, redacted URL origins. |
 | `src/source.rs` | Worker-thread data sources. Demo parses fixture JSON with `opencode_kit::model::parse_wire_page` and schedules streaming deltas for any session id. Live uses `opencode_kit::client::{Server, Prompt}` with bounded-timeout requests, worker-side page snapshot/digest work, generation-tagged events with pre-send cancellation checks, inline message reads, polling, delayed post-cancel refresh, live project listing plus `create_session` / `delete_session` / `open_project` commands (refreshing project and session lists, emitting succeeded/failed events), and a `SourceHandle` with a short cooperative shutdown/join bound. |
@@ -316,12 +319,12 @@ decode PNG attachments into RSFusion's `RgbaImage`.
 - **No enabled/disabled binding on `Button`/native controls**: Send/Cancel stay
   visually enabled and enforce guards in app logic; a disabled state binding
   would improve affordance.
-- **No composer container/TextArea padding or generic submit hook**: outer shell
-  spacing comes from the window margin/spacings; native `TextField`/`TextArea`
-  internal padding is whatever the platform control provides, and there is no
-  `on_submit` for multiline TextArea (so we removed the global Enter/Escape
-  shortcuts). Container `padding` props and a TextArea submit callback would let
-  the app restore keyboard-first sending without hacks.
+- **No composer container/TextArea padding**: outer shell spacing comes from
+  the window margin/spacings; native `TextField`/`TextArea` internal padding is
+  whatever the platform control provides. Enter-to-send uses RSFusion's
+  focus-scoped nested child `<Shortcut>` on the composer (Shift+Enter remains a
+  native newline; the search field has no shortcut); generic container padding
+  props remain unavailable.
 - `<ListBox>` still has no change callback, so the sidebar uses clickable
   `<Table>`s.
 - Canvas clips are rectangular, so rounded image borders cannot mask square image
@@ -337,7 +340,7 @@ decode PNG attachments into RSFusion's `RgbaImage`.
 
 ## Tests
 
-`cargo test` covers 153 headless tests, including targeted regressions for this pass:
+`cargo test` covers 155 headless tests, including targeted regressions for this pass:
 - text wrapping, long unbreakable words, UTF-8/emoji boundaries, code wrapping,
   char hit mapping, ellipsis;
 - markdown parsing (fences/unclosed fences, headings, lists, quotes, inline
@@ -372,7 +375,9 @@ decode PNG attachments into RSFusion's `RgbaImage`.
   expiry, hover tint under decor dots, selection copy, click-to-toggle and
   drag-selection end-to-end, draw test with balanced push/pop clips, native
   rounded-rect commands, theme font commands and `DrawCommand::Image`;
-- app shell widget tree, removed global Enter/Escape shortcuts, demo initial
+- app shell widget tree, F5-only root shortcuts and focus-scoped composer
+  Enter shortcut registration/dispatch (Shift+Enter unmatched, search field has
+  no shortcut, empty/whitespace Enter no-op preserves composer), demo initial
   loading, empty-send and closed-channel guards, live pre-accept send
   rollback/composer preservation, returned-id echo reconciliation, unloaded
   load-error acceptance, cancel notices at stable anchors with bounded
@@ -412,7 +417,9 @@ decode PNG attachments into RSFusion's `RgbaImage`.
 `cargo clippy --all-targets` is clean for this crate (the only warning is the
 upstream `net-trust` deprecated `rustls::crypto::ring::default_provider` call).
 Smoke-tested `QT_QPA_PLATFORM=offscreen` launch and Xvfb checks at 920×600 and
-1240×820 in the system light theme: F5 leaves the window at 920×600 with the
+1240×820 in the system light theme (including real Qt/X11 interaction:
+composer Enter submits and streams/clears, Shift+Enter inserts a newline without
+submitting, and Enter in search leaves the composer untouched); F5 leaves the window at 920×600 with the
 capped footer status/hint, the 1240×820 initial view starts cleanly at the mock
 sequence with no clipped preceding card (success notice, blue user card with
 icon actions, read_file tool row, Assistant 14:32 Demo reply with rounded

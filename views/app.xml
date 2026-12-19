@@ -34,7 +34,9 @@
                 </HStack>
                 <HLine/>
                 <HStack spacing="8">
-                    <TextArea model="composer" placeholder="Message OpenCode…" height="84" hstretch="true" onchange="#composer_changed" bgcolor="{{ surface_color }}" fgcolor="{{ fg_color }}"/>
+                    <TextArea model="composer" placeholder="Message OpenCode…  Enter sends · Shift+Enter adds a line" height="84" hstretch="true" onchange="#composer_changed" bgcolor="{{ surface_color }}" fgcolor="{{ fg_color }}">
+                        <Shortcut key="Enter" onpressed="#send"/>
+                    </TextArea>
                     <VStack spacing="6" width="96">
                         <Button onclick="#send" default="true">Send</Button>
                         <Button onclick="#cancel">Cancel</Button>
@@ -43,7 +45,7 @@
                 <HStack spacing="8">
                     <Text bgcolor="{{ bg_color }}" fgcolor="{{ muted_color }}">{{ status_line }}</Text>
                     <Spacer/>
-                    <Text bgcolor="{{ bg_color }}" fgcolor="{{ muted_color }}">Drag to select · Ctrl/Cmd+C · F5</Text>
+                    <Text bgcolor="{{ bg_color }}" fgcolor="{{ muted_color }}">Enter sends · Shift+Enter adds a line · F5</Text>
                 </HStack>
             </VStack>
         </Splitter>

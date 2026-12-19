@@ -2215,13 +2215,143 @@ mod tests {
             );
         }
         let xml = include_str!("../views/app.xml");
-        assert!(!xml.contains("<Shortcut key=\"Enter\""));
+        assert!(xml.contains("<Shortcut key=\"Enter\" onpressed=\"#send\"/>"));
         assert!(!xml.contains("<Shortcut key=\"Escape\""));
         assert!(!xml.contains("Refresh theme"));
-        assert!(!xml.contains("Enter sends"));
+        assert!(xml.contains("Enter sends · Shift+Enter adds a line"));
+        assert!(xml.contains("Enter sends · Shift+Enter adds a line · F5"));
         assert!(xml.contains("Jump to latest"));
-        assert!(xml.contains("Drag to select · Ctrl/Cmd+C · F5"));
         assert!(!xml.contains("Ctrl/Cmd+C copies · F5 refreshes"));
+    }
+
+    #[test]
+    fn composer_enter_shortcut_is_nested_registered_and_dispatches_send() {
+        use rsfusion::ports::dummy::DummyBackend;
+        use rsfusion::runner::{dispatch_event_public, flush_view_public};
+        use rsfusion::shortcut::{Key, Modifiers};
+        use rsfusion::tree::Event;
+
+        let (mut app, rx) = demo_app_with_channel();
+        app.generation = None;
+        app.composer.set("enter prompt".into());
+        let before = app.sessions[0].doc.borrow().message_count();
+        let mut view = IntoView::into_view(app);
+        let mut tree = view.view();
+        let mut backend = DummyBackend::new();
+        flush_view_public(&mut view, &mut tree, &mut backend);
+
+        let areas: Vec<_> = tree
+            .all_nodes()
+            .into_iter()
+            .filter(|id| tree.node(*id).kind == WidgetKind::TextArea)
+            .collect();
+        assert_eq!(areas.len(), 1);
+        let composer = areas[0];
+        let fields: Vec<_> = tree
+            .all_nodes()
+            .into_iter()
+            .filter(|id| tree.node(*id).kind == WidgetKind::TextField)
+            .collect();
+        assert_eq!(fields.len(), 1, "search field");
+        let search = fields[0];
+
+        // Root shortcuts stay F5-only; Enter is registered only on the
+        // composer TextArea, and the search TextField has no shortcuts.
+        let root = View::shortcuts(&view);
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0].key, Key::F5);
+        assert_eq!(root[0].mods, Modifiers::default());
+        assert_eq!(root[0].action.as_deref(), Some("refresh"));
+        assert!(root.iter().all(|shortcut| shortcut.key != Key::Enter));
+        assert!(root.iter().all(|shortcut| shortcut.key != Key::Escape));
+
+        let bindings = tree.widget_shortcuts(composer);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].key, Key::Enter);
+        assert_eq!(bindings[0].mods, Modifiers::default());
+        assert_eq!(bindings[0].action.as_deref(), Some("send"));
+        // Plain Enter matches; Shift+Enter is intentionally unmatched so the
+        // native editor inserts a newline.
+        assert!(bindings[0].matches_pressed(Key::Enter, false, false, false, false));
+        assert!(!bindings[0].matches_pressed(Key::Enter, false, true, false, false));
+        assert!(tree.widget_shortcuts(search).is_empty());
+        assert_eq!(backend.widget_shortcuts(composer).unwrap().len(), 1);
+        assert!(backend.widget_shortcuts(search).is_none());
+        let widget_shortcut_counts: usize = tree
+            .all_nodes()
+            .into_iter()
+            .map(|id| tree.widget_shortcuts(id).len())
+            .sum();
+        assert_eq!(widget_shortcut_counts, 1, "only composer Enter is widget-scoped");
+
+        // Dispatching the nested shortcut's controller action runs existing
+        // App::send: submits command, updates transcript, clears composer.
+        dispatch_event_public(
+            &mut view,
+            &mut tree,
+            &mut backend,
+            composer,
+            Event::Shortcut("send".into()),
+        );
+        assert_eq!(view.state().composer.get(), "");
+        assert_eq!(view.state().status_line.get(), "Sending to demo worker…");
+        assert_eq!(
+            view.state().sessions[0].doc.borrow().message_count(),
+            before + 2
+        );
+        match rx.try_recv().expect("send command from shortcut") {
+            SourceCommand::SendPrompt {
+                session_id,
+                text,
+                token,
+                ..
+            } => {
+                assert_eq!(session_id, DEMO_SESSION_ID);
+                assert_eq!(text, "enter prompt");
+                assert_eq!(view.state().generation.as_ref().unwrap().token, token);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn composer_enter_shortcut_empty_whitespace_keeps_composer_and_reports_noop() {
+        use rsfusion::ports::dummy::DummyBackend;
+        use rsfusion::runner::{dispatch_event_public, flush_view_public};
+        use rsfusion::tree::Event;
+
+        let (mut app, rx) = demo_app_with_channel();
+        app.generation = None;
+        app.composer.set("   \n\t  ".into());
+        let before = app.sessions[0].doc.borrow().message_count();
+        let mut view = IntoView::into_view(app);
+        let mut tree = view.view();
+        let mut backend = DummyBackend::new();
+        flush_view_public(&mut view, &mut tree, &mut backend);
+        let composer = tree
+            .all_nodes()
+            .into_iter()
+            .find(|id| tree.node(*id).kind == WidgetKind::TextArea)
+            .expect("composer TextArea");
+
+        dispatch_event_public(
+            &mut view,
+            &mut tree,
+            &mut backend,
+            composer,
+            Event::Shortcut("send".into()),
+        );
+        assert_eq!(view.state().composer.get(), "   \n\t  ");
+        assert_eq!(
+            view.state().status_line.get(),
+            "Nothing to send — type a message first."
+        );
+        assert!(view.state().generation.is_none());
+        assert_eq!(
+            view.state().sessions[0].doc.borrow().message_count(),
+            before
+        );
+        assert!(rx.try_recv().is_err(), "empty Enter must not send a command");
     }
 
     #[test]
