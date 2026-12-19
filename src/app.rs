@@ -111,9 +111,9 @@ enum LoadState {
 }
 
 #[derive(View)]
-#[view(path = "app.xml", prepare = "#prepare")]
+#[view(path = "mainwindow.xml", prepare = "#prepare")]
 pub struct App {
-    // Worker → UI inbox wired by <mpsc> in app.xml. Widget actions use the
+    // Worker → UI inbox wired by <mpsc> in mainwindow.xml. Widget actions use the
     // ConversationWidget's typed `#[event] onaction` deferred callback instead.
     inbox: Receiver<SourceMessage>,
 
@@ -2214,7 +2214,7 @@ mod tests {
                 "expected a {expected:?} widget in the shell"
             );
         }
-        let xml = include_str!("../views/app.xml");
+        let xml = include_str!("../views/mainwindow.xml");
         assert!(xml.contains("<Shortcut key=\"Enter\" onpressed=\"#send\"/>"));
         assert!(!xml.contains("<Shortcut key=\"Escape\""));
         assert!(!xml.contains("Refresh theme"));
