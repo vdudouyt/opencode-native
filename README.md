@@ -304,8 +304,9 @@ scrolling/scrollbar/Jump-to-latest behavior in a long transcript.
 
 ## Dependencies
 
-`Cargo.toml` depends on local `rsfusion` and `opencode-kit` paths. Because
-`opencode-kit` lives inside the `opencode-rune` workspace and inherits its git
+`Cargo.toml` uses `rsfusion` 0.1.7 from crates.io and a local `opencode-kit`
+path. Because `opencode-kit` lives inside the `opencode-rune` workspace and
+inherits its git
 `rune-core`/`rune-text` pin, two workarounds are documented there:
 1. `[patch.crates-io] parley_engine` mirrors `opencode-rune`'s patch at the same git rev.
 2. A direct `rustls` dependency enables the `ring` feature `net-trust` assumes

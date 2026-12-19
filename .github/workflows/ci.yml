@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  QT_QPA_PLATFORM: offscreen
+
+# A second push supersedes the first; don't pay for the stale run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: build & test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: opencode-native
+
+      # opencode-kit is still a path dependency in the opencode-rune workspace.
+      - uses: actions/checkout@v4
+        with:
+          repository: anomalyco/opencode-rune
+          ref: 015fd9139798e77a7f8a1de9cf5e7d4be256acb8
+          path: opencode-rune
+
+      # Use Ubuntu's versioned Rust packages rather than rustup. The default
+      # rustc/cargo in noble are 1.75, which cannot compile edition 2024;
+      # rustc-1.97/cargo-1.97 are the current system packages in noble-updates.
+      # Qt5 is only needed to build: RSFusion's build script probes Qt5 headers,
+      # and no test opens a display.
+      - name: Install system Rust and Qt5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            rustc-1.97 cargo-1.97 qtbase5-dev build-essential pkg-config cmake
+          echo /usr/lib/rust-1.97/bin >> "$GITHUB_PATH"
+
+      - name: Build and test
+        working-directory: opencode-native
+        run: |
+          cargo --version
+          rustc --version
+          cargo test --locked
