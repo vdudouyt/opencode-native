@@ -921,7 +921,14 @@ impl ConversationWidget {
             let oy = msg.top - scroll;
             let layout = &msg.layout;
             let clip_top = oy.max(0);
-            let clip_bottom = oy.saturating_add(msg.height).min(viewport_bottom);
+            // Panel borders are stroked on the layout boundary (the bottom
+            // edge at `oy + msg.height`), so include one extra pixel row;
+            // otherwise the bottom outline of the message's last panel is
+            // clipped away.
+            let clip_bottom = oy
+                .saturating_add(msg.height)
+                .saturating_add(1)
+                .min(viewport_bottom);
             if clip_bottom <= clip_top {
                 continue;
             }
@@ -1629,6 +1636,33 @@ mod tests {
             let v = widget.document.borrow().view.clone();
             widget.paint_state_view(&mut canvas, &palette, &v, &mut metrics);
             assert!(!canvas.commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn message_clip_includes_bottom_border_row() {
+        use rsfusion::canvas::DrawCommand;
+        let seed = demo_seed(crate::source::DEMO_SESSION_ID);
+        let mut widget = make_widget(seed.messages);
+        widget.document.borrow_mut().view = ConversationViewState::Ready;
+        let theme = widget.document.borrow().theme.clone();
+        let mut canvas = Canvas::with_theme(900, 2000, theme);
+        widget.draw(&mut canvas);
+        assert!(!widget.messages.is_empty());
+        for msg in &widget.messages {
+            let expected_height = msg.height.saturating_add(1);
+            assert!(
+                canvas.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    DrawCommand::PushClip { x, y, w, h }
+                        if *x == 0
+                            && *y == msg.top
+                            && *w == 900
+                            && *h == expected_height
+                )),
+                "message {} clip should include its bottom border row",
+                msg.id
+            );
         }
     }
 
