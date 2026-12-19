@@ -2,6 +2,8 @@
 //! thread; the UI sees only [`SourceEvent`] values arriving through RSFusion's
 //! mpsc wake mechanism.
 
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -30,6 +32,9 @@ const LIVE_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const LIVE_READ_TIMEOUT: Duration = Duration::from_secs(6);
 const LIVE_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_START_TIMEOUT: Duration = Duration::from_secs(15);
+const LOCAL_START_POLL: Duration = Duration::from_millis(100);
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const SHUTDOWN_JOIN_WAIT: Duration = Duration::from_millis(45);
 const SETTLED_REFRESH_DELAY: Duration = Duration::from_millis(350);
 const WORKER_TICK_MAX: Duration = Duration::from_millis(20);
@@ -66,6 +71,11 @@ const INITIAL_STREAM_CHUNKS: &[&str] = &[
 ];
 
 /// Pick demo vs live mode from CLI flags and environment.
+///
+/// Like the OpenCode CLI/Desktop, a normal launch tries the local background
+/// server first (reusing `service.json` or starting `opencode serve --service`).
+/// A server URL in `OPENCODE_SERVER_URL` is used as-is without starting a local
+/// service, and `--demo` forces the offline fixtures.
 pub fn resolve_source_mode() -> SourceMode {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--demo") {
@@ -75,24 +85,27 @@ pub fn resolve_source_mode() -> SourceMode {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let live_env = std::env::var("OPENCODE_NATIVE_LIVE")
-        .ok()
-        .map(|v| {
-            let v = v.trim().to_ascii_lowercase();
-            matches!(v.as_str(), "1" | "true" | "yes" | "on")
-        })
-        .unwrap_or(false);
-    let live_flag = args.iter().any(|a| a == "--live");
-    if live_flag || live_env || env_url.is_some() {
-        let base = env_url
-            .or_else(|| {
-                opencode_kit::local_service::read_local_service().map(|service| service.base)
-            })
-            .unwrap_or_else(|| opencode_kit::client::DEFAULT_SERVER.to_owned());
-        SourceMode::Live { base }
-    } else {
-        SourceMode::Demo
+    if let Some(base) = env_url {
+        return SourceMode::Live { base };
     }
+    if let Some(base) = args.iter().enumerate().find_map(|(index, arg)| {
+        if arg == "--server" {
+            args.get(index + 1)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        } else {
+            arg.strip_prefix("--server=")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        }
+    }) {
+        return SourceMode::Live { base };
+    }
+    let base = opencode_kit::local_service::read_local_service()
+        .map(|service| service.base)
+        .unwrap_or_else(|| opencode_kit::client::DEFAULT_SERVER.to_owned());
+    SourceMode::LiveLocal { base }
 }
 
 /// Percent-encode an OpenCode session id as a single URL path segment.
@@ -197,12 +210,16 @@ pub fn spawn_source(
     let generation = next_source_generation();
     let worker_cancel = Arc::clone(&cancel);
     let worker_tx = tx.clone();
+    let manages_local_server = matches!(mode, SourceMode::LiveLocal { .. });
     let spawn = std::thread::Builder::new()
         .name("opencode-source".into())
         .spawn(move || match mode {
             SourceMode::Demo => run_demo(cmd_rx, worker_tx, worker_cancel, generation),
             SourceMode::Live { base } => {
-                run_live(cmd_rx, worker_tx, base, worker_cancel, generation)
+                run_live(cmd_rx, worker_tx, base, false, worker_cancel, generation)
+            }
+            SourceMode::LiveLocal { base } => {
+                run_live(cmd_rx, worker_tx, base, true, worker_cancel, generation)
             }
         });
     match spawn {
@@ -213,14 +230,17 @@ pub fn spawn_source(
             generation,
         }),
         Err(err) => {
-            let _ = tx.send(SourceMessage {
-                generation,
-                event: SourceEvent::Error {
+            let message = format!("Could not start data-source thread: {err}");
+            let event = if manages_local_server {
+                SourceEvent::FallbackToDemo { reason: message }
+            } else {
+                SourceEvent::Error {
                     context: "Worker".into(),
-                    message: format!("Could not start data-source thread: {err}"),
+                    message,
                     fatal: true,
-                },
-            });
+                }
+            };
+            let _ = tx.send(SourceMessage { generation, event });
             None
         }
     }
@@ -622,14 +642,254 @@ fn load_live_messages(server: &Server, session_id: &str) -> Result<Vec<Message>,
     Ok(parse_messages(&page))
 }
 
+fn server_from_local_service(service: &opencode_kit::local_service::LocalService) -> Server {
+    let server = Server::new(&service.base);
+    match service.password.as_deref().filter(|p| !p.is_empty()) {
+        Some(password) => server.with_password(password),
+        None => server,
+    }
+}
+
+fn is_opencode_server(server: &Server) -> bool {
+    server
+        .get_within("/api/info", LOCAL_PROBE_TIMEOUT)
+        .ok()
+        .and_then(|value| opencode_kit::servers::probe::ServerInfo::from_json(&value))
+        .is_some()
+}
+
+fn healthy_registered_server() -> Option<Server> {
+    let service = opencode_kit::local_service::read_local_service()?;
+    let server = server_from_local_service(&service);
+    is_opencode_server(&server).then_some(server)
+}
+
+fn cli_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "opencode.exe"
+    } else {
+        "opencode"
+    }
+}
+
+fn cli_binary_names() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["opencode.exe", "opencode.cmd", "opencode.bat"]
+    } else {
+        &["opencode"]
+    }
+}
+
+fn home_directory() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn search_opencode_cli_in(
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            for name in cli_binary_names() {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Some(home) = home {
+        candidates.push(home.join(".opencode").join("bin").join(cli_binary_name()));
+        candidates.push(home.join(".bun").join("bin").join(cli_binary_name()));
+        candidates.push(home.join(".local").join("bin").join(cli_binary_name()));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/opencode"));
+        candidates.push(PathBuf::from("/usr/local/bin/opencode"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from("/usr/local/bin/opencode"));
+        candidates.push(PathBuf::from("/usr/bin/opencode"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn find_opencode_cli() -> Result<PathBuf, String> {
+    if let Some(explicit) = std::env::var_os("OPENCODE_BIN").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "OPENCODE_BIN points to {}, which is not a file.",
+            path.display()
+        ));
+    }
+    let path_var = std::env::var_os("PATH");
+    let home = home_directory();
+    search_opencode_cli_in(path_var.as_deref(), home.as_deref()).ok_or_else(|| {
+        "OpenCode CLI (`opencode`) was not found on PATH or in standard install locations."
+            .to_string()
+    })
+}
+
+fn opencode_command(cli: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        let lower = cli.to_string_lossy().to_ascii_lowercase();
+        if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+            let mut command = Command::new("cmd.exe");
+            command.arg("/c").arg(cli);
+            return command;
+        }
+    }
+    Command::new(cli)
+}
+
+fn spawn_local_opencode_service(cli: &Path) -> Result<Child, String> {
+    let mut command = opencode_command(cli);
+    command.arg("serve").arg("--service");
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+        .spawn()
+        .map_err(|err| format!("Could not start `{} serve --service`: {err}", cli.display()))
+}
+
+fn reap_service_child(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("opencode-service".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+fn wait_for_local_service(mut child: Child, cancel: &AtomicBool) -> Result<Server, String> {
+    let deadline = Instant::now() + LOCAL_START_TIMEOUT;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("OpenCode server startup was cancelled.".into());
+        }
+        if let Some(server) = healthy_registered_server() {
+            reap_service_child(child);
+            return Ok(server);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if let Some(server) = healthy_registered_server() {
+                    return Ok(server);
+                }
+                return Err(format!(
+                    "`opencode serve --service` exited before the server became ready ({status})."
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "Could not check the OpenCode server process: {err}"
+                ));
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "Timed out after {}s waiting for the local OpenCode server to start.",
+                LOCAL_START_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(LOCAL_START_POLL);
+    }
+}
+
+/// Reuse a healthy registered/plain local OpenCode server, or start the shared
+/// `opencode serve --service` daemon when none is running.
+fn ensure_local_server(
+    base_hint: &str,
+    tx: &rsfusion::mpsc::Sender<SourceMessage>,
+    generation: u64,
+    cancel: &AtomicBool,
+) -> Result<Server, String> {
+    if let Some(server) = healthy_registered_server() {
+        return Ok(server);
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err("OpenCode server startup was cancelled.".into());
+    }
+    let default = Server::new(opencode_kit::client::DEFAULT_SERVER);
+    if is_opencode_server(&default) {
+        return Ok(default);
+    }
+    if base_hint.trim_end_matches('/') != default.base.trim_end_matches('/') {
+        let hinted = Server::new(base_hint);
+        if is_opencode_server(&hinted) {
+            return Ok(hinted);
+        }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err("OpenCode server startup was cancelled.".into());
+    }
+    if !emit(
+        tx,
+        cancel,
+        generation,
+        SourceEvent::Loading {
+            label: "Starting local OpenCode server…".into(),
+        },
+    ) {
+        return Err("OpenCode server startup was cancelled.".into());
+    }
+    let cli = find_opencode_cli()?;
+    let child = spawn_local_opencode_service(&cli)?;
+    wait_for_local_service(child, cancel)
+}
+
+#[derive(Clone, Copy)]
+enum ConnectFailure {
+    FallbackDemo,
+    Fatal,
+}
+
+fn emit_connect_failure(
+    tx: &rsfusion::mpsc::Sender<SourceMessage>,
+    cancel: &AtomicBool,
+    generation: u64,
+    failure: ConnectFailure,
+    message: String,
+) {
+    let event = match failure {
+        ConnectFailure::FallbackDemo => SourceEvent::FallbackToDemo { reason: message },
+        ConnectFailure::Fatal => SourceEvent::Error {
+            context: "Connect".into(),
+            message,
+            fatal: true,
+        },
+    };
+    let _ = emit(tx, cancel, generation, event);
+}
+
 fn connect_live(
-    base: &str,
+    server: Server,
     tx: &rsfusion::mpsc::Sender<SourceMessage>,
     generation: u64,
     selected: Option<&str>,
     cancel: &AtomicBool,
+    failure: ConnectFailure,
 ) -> Option<Server> {
-    let shown = redacted_origin(base);
+    let base = server.base.clone();
+    let shown = redacted_origin(&base);
     if cancel.load(Ordering::SeqCst) {
         return None;
     }
@@ -643,7 +903,6 @@ fn connect_live(
     ) {
         return None;
     }
-    let server = Server::new(base);
     if cancel.load(Ordering::SeqCst) {
         return None;
     }
@@ -652,17 +911,12 @@ fn connect_live(
         return None;
     }
     if !reachable {
-        let _ = emit(
+        emit_connect_failure(
             tx,
             cancel,
             generation,
-            SourceEvent::Error {
-                context: "Connect".into(),
-                message: format!(
-                    "No OpenCode server is listening at {shown}. Run without --live for the offline demo, or start `opencode serve`."
-                ),
-                fatal: true,
-            },
+            failure,
+            format!("No OpenCode server is listening at {shown}."),
         );
         return None;
     }
@@ -676,18 +930,15 @@ fn connect_live(
     let mut sessions = match listed {
         Ok(sessions) => sessions,
         Err(err) => {
-            let _ = emit(
+            emit_connect_failure(
                 tx,
                 cancel,
                 generation,
-                SourceEvent::Error {
-                    context: "Connect".into(),
-                    message: format!(
-                        "{shown} did not answer as an OpenCode server: {}",
-                        wire_error_text(&err)
-                    ),
-                    fatal: true,
-                },
+                failure,
+                format!(
+                    "{shown} did not answer as an OpenCode server: {}",
+                    wire_error_text(&err)
+                ),
             );
             return None;
         }
@@ -736,7 +987,7 @@ fn connect_live(
         generation,
         SourceEvent::Initial {
             mode: SourceMode::Live {
-                base: redacted_origin(base),
+                base: redacted_origin(&base),
             },
             sessions,
             status,
@@ -887,11 +1138,48 @@ struct SettledRefresh {
 fn run_live(
     cmd_rx: Receiver<SourceCommand>,
     tx: rsfusion::mpsc::Sender<SourceMessage>,
-    base: String,
+    mut base: String,
+    manage_local: bool,
     cancel: Arc<AtomicBool>,
     generation: u64,
 ) {
-    let mut server: Option<Server> = connect_live(&base, &tx, generation, None, &cancel);
+    let initial = if manage_local {
+        match ensure_local_server(&base, &tx, generation, &cancel) {
+            Ok(server) => {
+                base.clone_from(&server.base);
+                connect_live(
+                    server,
+                    &tx,
+                    generation,
+                    None,
+                    &cancel,
+                    ConnectFailure::FallbackDemo,
+                )
+            }
+            Err(reason) => {
+                let _ = emit(
+                    &tx,
+                    &cancel,
+                    generation,
+                    SourceEvent::FallbackToDemo { reason },
+                );
+                None
+            }
+        }
+    } else {
+        connect_live(
+            Server::new(&base),
+            &tx,
+            generation,
+            None,
+            &cancel,
+            ConnectFailure::FallbackDemo,
+        )
+    };
+    let Some(initial) = initial else {
+        return;
+    };
+    let mut server: Option<Server> = Some(initial);
     let mut poll: Option<LivePoll> = None;
     let mut settled_refresh: Option<SettledRefresh> = None;
 
@@ -1203,7 +1491,40 @@ fn run_live(
             Ok(SourceCommand::Refresh { selected }) => {
                 poll = None;
                 settled_refresh = None;
-                server = connect_live(&base, &tx, generation, selected.as_deref(), &cancel);
+                if manage_local {
+                    match ensure_local_server(&base, &tx, generation, &cancel) {
+                        Ok(next) => {
+                            base.clone_from(&next.base);
+                            server = connect_live(
+                                next,
+                                &tx,
+                                generation,
+                                selected.as_deref(),
+                                &cancel,
+                                ConnectFailure::Fatal,
+                            );
+                        }
+                        Err(reason) => {
+                            emit_connect_failure(
+                                &tx,
+                                &cancel,
+                                generation,
+                                ConnectFailure::Fatal,
+                                reason,
+                            );
+                            server = None;
+                        }
+                    }
+                } else {
+                    server = connect_live(
+                        Server::new(&base),
+                        &tx,
+                        generation,
+                        selected.as_deref(),
+                        &cancel,
+                        ConnectFailure::Fatal,
+                    );
+                }
             }
             Ok(SourceCommand::Shutdown) => return,
             Err(RecvTimeoutError::Timeout) => {}
@@ -1413,6 +1734,60 @@ mod tests {
         assert!(!label.contains("pw"));
         assert!(!label.contains("secret"));
         assert!(label.contains("example.com"));
+    }
+
+    #[test]
+    fn live_worker_emits_demo_fallback_when_server_is_unreachable() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (tx, rx) = rsfusion::mpsc::channel::<SourceMessage>();
+        let handle = spawn_source(
+            SourceMode::Live {
+                base: format!("http://{addr}"),
+            },
+            tx,
+        )
+        .expect("live worker");
+        let fallback = loop {
+            let message = wait_message(&rx, Duration::from_secs(3)).expect("fallback event");
+            if let SourceEvent::FallbackToDemo { reason } = message.event {
+                break reason;
+            }
+        };
+        assert!(fallback.contains("No OpenCode server is listening"));
+        drop(handle);
+    }
+
+    #[test]
+    fn search_opencode_cli_finds_path_and_home_candidates() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "opencode-native-cli-search-{}-{unique}",
+            std::process::id()
+        ));
+        let path_bin = root.join("path-bin");
+        let home_bin = root.join("home").join(".opencode").join("bin");
+        std::fs::create_dir_all(&path_bin).unwrap();
+        std::fs::create_dir_all(&home_bin).unwrap();
+        let path_cli = path_bin.join(cli_binary_name());
+        let home_cli = home_bin.join(cli_binary_name());
+        std::fs::write(&path_cli, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&home_cli, b"#!/bin/sh\n").unwrap();
+
+        let from_path = search_opencode_cli_in(
+            Some(path_bin.as_os_str()),
+            Some(&root.join("empty-home")),
+        );
+        assert_eq!(from_path.as_deref(), Some(path_cli.as_path()));
+        let from_home = search_opencode_cli_in(None, Some(&root.join("home")));
+        assert_eq!(from_home.as_deref(), Some(home_cli.as_path()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

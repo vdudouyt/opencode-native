@@ -5,24 +5,34 @@ widgets + a self-drawn canvas) and the reusable headless `opencode-kit` client
 and message model.
 
 The app is safe Rust (`#![forbid(unsafe_code)]` plus Cargo's `unsafe_code =
-"forbid"` lint) and works offline with a clean mock-sequence default session
-plus a rich fixture session. It always
-follows the OS-resolved RSFusion theme and OS UI/monospace fonts, and can also
-connect to a real OpenCode server with `--live` / `OPENCODE_SERVER_URL`.
+"forbid"` lint). By default it follows the OpenCode CLI/Desktop startup flow:
+reuse a running local OpenCode background service registered in `service.json`
+(or one listening at `http://127.0.0.1:4096`), or start `opencode serve
+--service` when the OpenCode CLI is installed. If starting or connecting to the
+server fails (for example the CLI is missing), it shows an **Info** dialog with
+guidance including `OPENCODE_SERVER_URL` / `OPENCODE_SERVER_PASSWORD` and starts
+in offline demo mode. It always follows the OS-resolved RSFusion theme and OS
+UI/monospace fonts.
 
 ## Run
 
 ```sh
-# Offline demo (default): four sessions, clean mock default transcript + rich fixture session, streaming
+# Default: try the local OpenCode server (reuse/start), fall back to demo with an Info dialog
 cargo run
+
+# Force the offline demo: four sessions, clean mock default transcript + rich fixture session, streaming
+cargo run -- --demo
+
+# Explicit server URL (no local service is started; falls back to demo if unreachable)
+OPENCODE_SERVER_URL=http://127.0.0.1:4096 cargo run
+OPENCODE_SERVER_URL=http://127.0.0.1:4096 OPENCODE_SERVER_PASSWORD=... cargo run
+cargo run -- --server http://127.0.0.1:4096
+
+# --live is also accepted for compatibility; without a URL it auto-discovers/starts the local service
+cargo run -- --live
 
 # The app always follows rsfusion::theme::current() (OS palette + OS fonts).
 # Use the header "Refresh theme" button to re-query the OS palette/fonts.
-
-# Live server mode (lists sessions, loads messages, submits prompts, polls replies)
-cargo run -- --live
-OPENCODE_SERVER_URL=http://127.0.0.1:4096 cargo run -- --live
-OPENCODE_SERVER_URL=http://127.0.0.1:4096 OPENCODE_SERVER_PASSWORD=... cargo run -- --live
 
 # Tests
 cargo test
@@ -149,7 +159,23 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
 
 ## Demo vs live
 
-**Demo (default)** — fully works offline:
+**Startup (default)** — follows the shared-daemon flow:
+- With no explicit server URL (`--demo` absent), it probes the local service
+  registration in `<XDG_STATE_HOME or ~/.local/state>/opencode/service.json`
+  (plus config-dir fallbacks) and `http://127.0.0.1:4096`.
+- If none answers `/api/info`, it resolves `opencode` from `PATH`, standard
+  install directories (`~/.opencode/bin`, `~/.bun/bin`, `~/.local/bin`, …), or
+  `OPENCODE_BIN`, then starts `opencode serve --service` detached and waits for
+  it to register and become ready.
+- If the CLI is missing, startup fails, or the server is unreachable, the worker
+  emits `FallbackToDemo`; the UI shows a native Info dialog explaining the
+  failure and pointing at `OPENCODE_SERVER_URL` (and optional
+  `OPENCODE_SERVER_PASSWORD`), then switches to the offline demo source.
+- `OPENCODE_SERVER_URL` / `--server` target an explicit server without starting
+  a local service; failures there also show the Info dialog and fall back to
+  demo. `--demo` forces the offline fixtures with no startup attempt.
+
+**Demo (`--demo` or fallback)** — fully works offline:
 - Four sessions/projects sidebar, filtering, session switching, empty-search hint.
   The default **Refactor transcript layout** session contains only the clean mock
   sequence, while **Rich transcript fixtures** (same `opencode-native` project)
@@ -166,8 +192,8 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
   refresh. Demo reply quotes use character-safe truncation at 120 characters
   with trailing-whitespace trim plus an ellipsis.
 
-**Live (`--live` / `OPENCODE_SERVER_URL` / `OPENCODE_NATIVE_LIVE=1`)** — compiled and wired:
-- Resolves base URL from `OPENCODE_SERVER_URL`, else registered `service.json`, else `http://127.0.0.1:4096`. `Server::new` also picks up `OPENCODE_SERVER_PASSWORD` / local service credentials.
+**Live (default local service / `--live` / `OPENCODE_SERVER_URL` / `--server`)** — compiled and wired:
+- Resolves base URL from `OPENCODE_SERVER_URL` / `--server`, else registered `service.json`, else `http://127.0.0.1:4096`. `Server::new` also picks up `OPENCODE_SERVER_PASSWORD` / local service credentials. Local managed mode reuses an `/api/info`-verified server or starts `opencode serve --service` and adopts its registered origin/password; initial startup failures fall back to demo with the Info dialog, while later load failures stay recoverable Error states with Retry.
 - UI-facing server labels/errors show only a redacted origin (scheme + host[:port]): userinfo, path, query and fragment secrets are never displayed. Session IDs are validated and percent-encoded as single path segments before every request.
 - Worker checks reachability (250 ms TCP), lists root sessions, and loads session message pages with `Server::get_within` (bounded timeout) **without** the experimental media-URI capability header, so attachments arrive inline for local PNG decoding and rendered `RgbaImage` blocks.
 - Sending uses `Server::send` with `Prompt { id: Some(user_id), text, .. }`, where `user_id` comes from `opencode_kit::client::message_id()` (a server-compatible ascending id). The actual returned echo id (`data.id`, or fallback `user_id`) is stored in `Generation.echo_id` and used consistently for `LivePromptAccepted`, the local echo, and reconciliation. A live send does not mutate the doc, composer or loaded flag until acceptance; acceptance also marks an unloaded/load-error session loaded and clears its load error. Pre-accept failures are clean no-ops with the composer preserved.

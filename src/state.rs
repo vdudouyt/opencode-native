@@ -733,14 +733,21 @@ impl SessionEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceMode {
     Demo,
+    /// Explicit server URL passed by the user (`OPENCODE_SERVER_URL`): connect to
+    /// it only; do not try to start a local background service.
     Live { base: String },
+    /// Local OpenCode server mode: discover `service.json`, reuse a running
+    /// server, or start `opencode serve --service` when none is running.
+    LiveLocal { base: String },
 }
 
 impl SourceMode {
     pub fn label(&self) -> String {
         match self {
             SourceMode::Demo => "DEMO · local fixture".into(),
-            SourceMode::Live { base } => format!("LIVE · {}", redacted_origin(base)),
+            SourceMode::Live { base } | SourceMode::LiveLocal { base } => {
+                format!("LIVE · {}", redacted_origin(base))
+            }
         }
     }
 }
@@ -809,6 +816,11 @@ pub enum SourceEvent {
     },
     Status {
         message: String,
+    },
+    /// The live source could not start or reach the OpenCode server. The UI
+    /// shows an informational dialog with this reason and falls back to demo mode.
+    FallbackToDemo {
+        reason: String,
     },
     Error {
         context: String,

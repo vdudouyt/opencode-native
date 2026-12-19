@@ -41,6 +41,22 @@ fn truncate_footer_status(raw: &str) -> String {
     out
 }
 
+fn demo_fallback_message(reason: &str) -> String {
+    format!(
+        "Could not start the OpenCode server: {reason}\n\n\
+         Starting in demo mode instead.\n\n\
+         To use a real server, set OPENCODE_SERVER_URL (for example http://127.0.0.1:4096) \
+         and, if needed, OPENCODE_SERVER_PASSWORD, then restart OpenCode Native. \
+         You can also install the OpenCode CLI or run `opencode serve --service`."
+    )
+}
+
+fn show_info_dialog(message: &str) {
+    if rsfusion::ports::try_with_services(|_| ()).is_some() {
+        rsfusion::msgbox_info!("{message}");
+    }
+}
+
 #[derive(Clone, Debug)]
 struct LocalNotice {
     id: String,
@@ -936,6 +952,25 @@ impl App {
         }
     }
 
+    fn fallback_to_demo(&mut self, reason: String) {
+        let message = demo_fallback_message(&reason);
+        self.mode = SourceMode::Demo;
+        self.source = None;
+        self.active_generation = None;
+        self.generation = None;
+        self.selected = None;
+        self.sessions.clear();
+        self.overlays.clear();
+        self.visible_sessions.clear();
+        self.visible_projects = vec![None];
+        self.selected_project = None;
+        self.load_state = LoadState::Loading("Starting DEMO · local fixture".into());
+        let _ = self.start_source();
+        self.set_status("Server unavailable — using demo mode.");
+        self.sync_view_and_header();
+        show_info_dialog(&message);
+    }
+
     fn on_source_event(&mut self, event: SourceEvent) {
         match event {
             SourceEvent::Loading { label } => {
@@ -953,9 +988,14 @@ impl App {
                 sessions,
                 status,
             } => {
-                // Keep `self.mode` as the original (possibly credentialed) mode
-                // for respawns; its label always redacts credentials for display.
-                let _ = mode;
+                // Keep an explicit `Live` mode exactly as supplied (possibly
+                // credentialed) for respawns; managed local mode follows the
+                // daemon's actual registered origin.
+                if let (SourceMode::LiveLocal { .. }, SourceMode::Live { base }) =
+                    (&self.mode, &mode)
+                {
+                    self.mode = SourceMode::LiveLocal { base: base.clone() };
+                }
                 let preserve = self.selected.clone();
                 self.load_state = LoadState::Ready;
                 let entries: Vec<SessionEntry> =
@@ -1165,6 +1205,9 @@ impl App {
                 if self.selected.as_deref() == Some(session_id.as_str()) {
                     self.sync_view_and_header();
                 }
+            }
+            SourceEvent::FallbackToDemo { reason } => {
+                self.fallback_to_demo(reason);
             }
             SourceEvent::Status { message } => {
                 self.set_status(message);
@@ -1873,6 +1916,49 @@ mod tests {
                 .starts_with("Theme refreshed from OS (")
         );
         assert!(!app.status_line.get().contains("Dark (Dark)"));
+    }
+
+    #[test]
+    fn fallback_to_demo_shows_env_hint_and_switches_source_mode() {
+        let message = demo_fallback_message("OpenCode CLI was not found");
+        assert!(message.contains("OpenCode CLI was not found"));
+        assert!(message.contains("OPENCODE_SERVER_URL"));
+        assert!(message.contains("OPENCODE_SERVER_PASSWORD"));
+        assert!(message.contains("demo mode"));
+
+        let mut app = App::new(SourceMode::LiveLocal {
+            base: "http://127.0.0.1:4096".into(),
+        });
+        app.on_source_event(SourceEvent::FallbackToDemo {
+            reason: "OpenCode CLI was not found".into(),
+        });
+        assert_eq!(app.mode, SourceMode::Demo);
+        assert!(app.source.is_some());
+        assert!(app.source_badge.get().contains("DEMO"));
+        assert!(app.status_line.get().to_lowercase().contains("demo"));
+        app.source = None;
+    }
+
+    #[test]
+    fn managed_local_mode_reports_actual_registered_origin() {
+        let mut app = App::new(SourceMode::LiveLocal {
+            base: "http://127.0.0.1:4096".into(),
+        });
+        let sessions = source::demo_sessions().unwrap();
+        app.on_source_event(SourceEvent::Initial {
+            mode: SourceMode::Live {
+                base: "http://127.0.0.1:49374".into(),
+            },
+            sessions,
+            status: "connected".into(),
+        });
+        assert_eq!(
+            app.mode,
+            SourceMode::LiveLocal {
+                base: "http://127.0.0.1:49374".into()
+            }
+        );
+        assert!(app.source_badge.get().contains("49374"));
     }
 
     #[test]
