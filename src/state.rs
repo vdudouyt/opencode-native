@@ -645,6 +645,80 @@ pub fn redacted_origin(raw: &str) -> String {
     }
 }
 
+/// An explicit project entry shown in the sidebar even when it has no sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectSeed {
+    pub name: String,
+    pub directory: String,
+}
+
+/// Basename-derived project name with the same normalization used by live
+/// session seeds.
+pub fn project_name_from_directory(directory: &str) -> String {
+    let normalized = normalize_project_directory(directory);
+    normalized
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Workspace")
+        .to_string()
+}
+
+/// Lightweight lexical normalization for project directories (trim, unify
+/// separators, resolve `.`/`..` segments, collapse duplicate slashes, strip
+/// trailing separators). Used as the primary project identity without touching
+/// the filesystem.
+pub fn normalize_project_directory(directory: &str) -> String {
+    let replaced = directory.trim().replace('\\', "/");
+    if replaced.is_empty() {
+        return String::new();
+    }
+    let absolute = replaced.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in replaced.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        if joined.is_empty() {
+            "/".into()
+        } else {
+            format!("/{joined}")
+        }
+    } else {
+        joined
+    }
+}
+
+/// Pure helper used by the Create project menu action (and tests, without the
+/// native directory picker): derive a project name from the directory basename.
+pub fn project_seed_from_directory(directory: &std::path::Path) -> Option<ProjectSeed> {
+    let directory_string = normalize_project_directory(&directory.to_string_lossy());
+    if directory_string.is_empty() {
+        return None;
+    }
+    let name = directory
+        .file_name()
+        .and_then(|part| part.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())?
+        .to_string();
+    Some(ProjectSeed {
+        name,
+        directory: directory_string,
+    })
+}
+
 /// A worker-built session handed to the UI.
 #[derive(Clone, Debug)]
 pub struct SessionSeed {
@@ -735,10 +809,14 @@ pub enum SourceMode {
     Demo,
     /// Explicit server URL passed by the user (`OPENCODE_SERVER_URL`): connect to
     /// it only; do not try to start a local background service.
-    Live { base: String },
+    Live {
+        base: String,
+    },
     /// Local OpenCode server mode: discover `service.json`, reuse a running
     /// server, or start `opencode serve --service` when none is running.
-    LiveLocal { base: String },
+    LiveLocal {
+        base: String,
+    },
 }
 
 impl SourceMode {
@@ -759,16 +837,31 @@ pub enum SourceCommand {
         session_id: String,
     },
     SendPrompt {
+        /// App-assigned prompt/generation token (0 is reserved for the demo
+        /// fixture's initial stream).
+        token: u64,
         session_id: String,
         user_id: String,
         assistant_id: Option<String>,
         text: String,
     },
     Cancel {
+        token: u64,
         session_id: String,
     },
     Refresh {
         selected: Option<String>,
+    },
+    CreateSession {
+        project: String,
+        directory: String,
+    },
+    DeleteSession {
+        session_id: String,
+    },
+    CreateProject {
+        name: String,
+        directory: String,
     },
     Shutdown,
 }
@@ -782,21 +875,27 @@ pub enum SourceEvent {
     Initial {
         mode: SourceMode,
         sessions: Vec<SessionSeed>,
+        projects: Vec<ProjectSeed>,
         status: String,
     },
     TranscriptLoaded {
+        /// `Some` for prompt/poll-originated refreshes; `None` for explicit
+        /// session loads and initial page replacement.
+        token: Option<u64>,
         session_id: String,
         messages: Vec<Message>,
         snapshots: Option<MessageSnapshots>,
         status: String,
     },
     AssistantDelta {
+        token: u64,
         session_id: String,
         message_id: String,
         kind: DeltaKind,
         chunk: String,
     },
     AssistantDone {
+        token: u64,
         session_id: String,
         message_id: Option<String>,
         cancelled: bool,
@@ -807,14 +906,43 @@ pub enum SourceEvent {
         message: String,
     },
     CancelFailed {
+        token: u64,
         session_id: String,
         message: String,
     },
     LivePromptAccepted {
+        token: u64,
         session_id: String,
         message_id: Option<String>,
     },
+    SessionCreated {
+        session: SessionSeed,
+        status: String,
+    },
+    SessionCreateFailed {
+        message: String,
+    },
+    SessionDeleted {
+        session_id: String,
+        status: String,
+    },
+    SessionDeleteFailed {
+        session_id: String,
+        message: String,
+    },
+    ProjectCreated {
+        project: ProjectSeed,
+        projects: Vec<ProjectSeed>,
+        /// Refreshed live session list when available; the UI merges only
+        /// missing sessions so active/loaded transcripts are not discarded.
+        sessions: Option<Vec<SessionSeed>>,
+        status: String,
+    },
+    ProjectCreateFailed {
+        message: String,
+    },
     Status {
+        token: Option<u64>,
         message: String,
     },
     /// The live source could not start or reach the OpenCode server. The UI
@@ -823,6 +951,7 @@ pub enum SourceEvent {
         reason: String,
     },
     Error {
+        token: Option<u64>,
         context: String,
         message: String,
         fatal: bool,

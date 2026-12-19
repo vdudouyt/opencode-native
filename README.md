@@ -56,7 +56,18 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
 - Sidebar: filter projects (`All projects` + one row per project), search
   sessions, click a session to open it; an empty search/project shows a short
   empty-state hint. Streaming rows keep a fixed two-character indicator slot so
-  titles do not shift.
+  titles do not shift. Right-click Projects for **Create project** and
+  right-click Sessions for **Create session** / row-only **Delete session**
+  (RSFusion generic `ContextMenu` + `MenuContext`, wired through XML).
+  Creating a project uses the native directory picker and derives the project
+  name from the directory basename; project identity prefers the normalized
+  directory (same-basename directories elsewhere are rejected with a clear
+  status instead of redirecting selection, while server-provided duplicate
+  basenames are retained with disambiguated directory labels), and zero-session
+  projects persist and can hold newly created sessions. Demo edits are immediate; live
+  create/delete/project operations run on the source worker and reconcile on
+  success without blocking the UI or corrupting state on failure (empty live
+  workspaces require selecting/creating a project first).
 - Conversation: mouse wheel / Up / Down / PgUp / PgDn / Home / End scroll (when
   the conversation widget is focused); the view follows new messages at the
   bottom unless you scroll away. When detached, the widget emits
@@ -80,10 +91,10 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
 
 | File | Responsibility |
 |---|---|
-| `views/app.xml` | RSFusion XML shell: window outer margin, `Splitter`, project/session `Table`s, search `TextField`, empty-search hint, session header, `TextArea` composer, conditional native **↓ Jump to latest** row outside the canvas, `ConversationWidget` bound with `onaction="#on_widget_action"`, Send/Cancel/Refresh buttons, F5 shortcut, worker inbox mpsc wiring. |
-| `src/app.rs` | `App` view controller. `prepare` reads `theme::current()`, `apply_resolved_theme` maps OS palette/fonts into app state; sidebar projection, send/cancel/refresh, worker lifecycle, recoverable load errors, source event handling, typed `on_widget_action` event handler (EditPrompt, Reload, FollowBottomChanged/Jump row). |
-| `src/state.rs` | Presentation layer around opencode-kit's canonical `Message` values (stored in a plain `Vec` to avoid mutating `Transcript::messages` directly and staling its private incremental index). `SessionDoc` caches per-message version stamps plus receive-time signatures and user attachment snapshots (`MessageSnapshots`), so replacements never recompute old hashes or reread overwritten globals. Defines `SourceEvent`/`SourceMessage`/`SourceCommand`/`WidgetAction`, redacted URL origins. |
-| `src/source.rs` | Worker-thread data sources. Demo parses fixture JSON with `opencode_kit::model::parse_wire_page` and schedules streaming deltas. Live uses `opencode_kit::client::{Server, Prompt}` with bounded-timeout requests, worker-side page snapshot/digest work, generation-tagged events with pre-send cancellation checks, inline message reads, polling, delayed post-cancel refresh, and a `SourceHandle` with a short cooperative shutdown/join bound. |
+| `views/app.xml` | RSFusion XML shell: window outer margin, `Splitter`, project/session `Table`s with `contextmenu="project_menu"` / `contextmenu="session_menu"`, root-level `<ContextMenu>` definitions (Create project always; Create session always + Delete session `when="row"`), search `TextField`, empty-search hint, session header, `TextArea` composer, conditional native **↓ Jump to latest** row outside the canvas, `ConversationWidget` bound with `onaction="#on_widget_action"`, Send/Cancel/Refresh buttons, F5 shortcut, worker inbox mpsc wiring. |
+| `src/app.rs` | `App` view controller. `prepare` reads `theme::current()`, `apply_resolved_theme` maps OS palette/fonts into app state; explicit `ProjectSeed` list (zero-session projects persist through rebuilds), sidebar projection, send/cancel/refresh, worker lifecycle, recoverable load errors, source event handling, typed `on_widget_action` event handler (EditPrompt, Reload, FollowBottomChanged/Jump row), and `MenuContext` handlers for create/delete session and create project (pure `project_seed_from_directory` helper plus safe native directory-picker cancellation). |
+| `src/state.rs` | Presentation layer around opencode-kit's canonical `Message` values (stored in a plain `Vec` to avoid mutating `Transcript::messages` directly and staling its private incremental index). `SessionDoc` caches per-message version stamps plus receive-time signatures and user attachment snapshots (`MessageSnapshots`), so replacements never recompute old hashes or reread overwritten globals. Defines `ProjectSeed`, `SourceEvent`/`SourceMessage`/`SourceCommand`/`WidgetAction`, redacted URL origins. |
+| `src/source.rs` | Worker-thread data sources. Demo parses fixture JSON with `opencode_kit::model::parse_wire_page` and schedules streaming deltas for any session id. Live uses `opencode_kit::client::{Server, Prompt}` with bounded-timeout requests, worker-side page snapshot/digest work, generation-tagged events with pre-send cancellation checks, inline message reads, polling, delayed post-cancel refresh, live project listing plus `create_session` / `delete_session` / `open_project` commands (refreshing project and session lists, emitting succeeded/failed events), and a `SourceHandle` with a short cooperative shutdown/join bound. |
 | `assets/*.json` | Demo conversation pages in OpenCode wire format. `demo_mock.json` is the clean default transcript: success notice card, `Test test` user card, collapsed `read_file src/transcript.rs` tool row, and streaming `Demo reply` assistant card. `demo_conversation.json` backs the separate sidebar session **Rich transcript fixtures**, preserving compaction, user Markdown + PNG attachment, reasoning/Markdown/code/diff/tool calls, shell note, notices, and error/retry fixtures. |
 | `src/widget.rs` | `ConversationWidget` (`#[derive(Widget)] #[widget(draw)]`, `SelfDrawn`): exposes typed `#[event] onaction: EventCallback<WidgetAction>` (replacing the old actions mpsc bridge), viewport/message `push_clip`/`pop_clip`, per-message layout/font cache, virtualized painting, hit regions, rounded panels, compact inline-code pills, slim 4px scrollbar thumb painted behind cards (larger invisible drag target; overlapping controls win clicks/hover while exposed slivers stay draggable), follow-bottom event reporting/jump request consumption, fold/copy controls, selection validation/clipboard, hover/toast, loading/empty/error states (bounded error panel), image painting via `Canvas::draw_image`. |
 | `src/layout.rs` | Pure message layout engine implementing the transcript redesign: compact mock type/vertical rhythm (~40px notice/tool rows, ~74px user card, ~325px assistant card, ~102px code block at 940px card width), white rounded cards, right-aligned blue user cards with icon buttons, blue-accented assistant cards with local HH:MM timestamps/regular-weight title/rounded capsule quote/inline-code chips/code blocks, standalone full-width icon tool cards with proportional subtle targets, success/error notice cards, reasoning/compaction/shell/error restyling, `Decor::Icon` emissions, lightweight syntax highlighting, plus prior lazy details, caps, selection helpers and tiny-width safety. |
@@ -187,6 +198,19 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
   sequence, while **Rich transcript fixtures** (same `opencode-native` project)
   keeps the compaction/attachment/reasoning/edit/bash diff/shell note/error
   fixtures reachable from the sidebar.
+- Context menus create/delete sessions and create zero-session projects. New
+  demo sessions open empty (ready to send immediately), are inserted at the top
+  of the sidebar, and stream replies from the demo worker by session id;
+  creating one while another generation is active cancels/replaces the old
+  worker stream and suppresses late stale completion/status events using
+  explicit per-prompt tokens; sending into that superseded session is rejected
+  until its delayed cancellation settles, and old tokens stay suppressed
+  afterward. Deleting a
+  session resolves the exact visible row, cancels a matching active generation,
+  and selects the next visible session or clears to a proper Empty
+  conversation/header state when none remain; explicit projects remain with
+  count 0. Refresh keeps a selected zero-session project empty instead of
+  falling back to an out-of-filter session.
 - Fixtures are parsed on the worker thread through opencode-kit's lenient wire parser.
 - Initial streaming assistant reply grows via worker deltas arriving over RSFusion's mpsc wake; Cancel stops it and appends a notice. The tail chunks complete the mock's final offline paragraph so the settled 1240×820 bottom-follow view starts cleanly with the green-check `Everything is ready for review.` notice and no partially clipped preceding card: blue `You` card with outlined Copy/Edit icon buttons, collapsed `read_file` tool row with `src/transcript.rs` and Done check, and the `Assistant 14:32` / `Demo reply` card with rounded capsule quote, compact 11px inline-code chips, rust code block Copy button and muted bottom paragraph.
 - Sending a demo prompt validates the worker channel first, then appends canonical
@@ -207,8 +231,9 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
 - The worker polls the message page every ~350 ms (signature-compared, unchanged message versions preserved) until the assistant turn finishes/errors or 120 s elapses. One turn can contain multiple assistant messages (OpenCode steps), so a completed assistant message is not treated as the end of the turn while `/api/session/active` still reports the session running; when that endpoint is unreadable the poller waits a short bounded grace period before finishing. The timeout is checked before and after every network attempt, so repeated failures still end the generation with a timeout error. An explicit `after_id` missing from the page keeps waiting instead of falling back to an older user turn; fallback only applies when no prompt id was recorded.
 - Cancel calls `Server::stop` on the encoded segment and inspects `Ok(Option<bool>)`: only `Some(true)` counts as success. `Some(false)`, `None`, or errors emit `CancelFailed`, surface in status/notice, and keep the generation/poll active for retry. Successful cancel emits the cancellation notice immediately and schedules a delayed settled refresh (350 ms) instead of racing an immediate stale reload; notices are preserved through it.
 - Nonfatal load failures enter a recoverable Error view with Retry; Retry/Refresh respawns a missing/dead worker and reloads.
+- Context-menu operations are asynchronous worker commands: Create session calls `Server::create_session(directory)` (live empty-directory requests are guarded with `Create or select a project first.`) and inserts/selects the returned session seed; creating while another generation is active cancels/stops the old poll and suppresses stale completion/status including the delayed settled refresh and out-of-order `LivePromptAccepted`. Worker events carry the prompt token so only the current generation can update status/completion; sends to a superseded session wait/reject until its cancellation settles, and superseded tokens remain suppressed across later sends. Delete session calls `Server::delete_session`, dedupes concurrent pending requests for the same session, and removes locally only on success (clearing matching poll/settled refresh and active generation); Create project calls `Server::open_project(directory)`, emits the server-resolved `LocationInfo`/project directory and name (matching existing projects by normalized directory), refreshes server projects and session lists, and surfaces failures in status without mutating local state. Project lists use the same bounded `LIVE_LIST_TIMEOUT` policy as session lists. If no source handle is available the actions show a clear error and leave state unchanged. Replacing an active demo stream or live poll always terminates it first with a cancelled `AssistantDone` rather than overwriting it silently.
 - `SourceHandle` owns the worker join handle and on drop sends Shutdown, closes the channel, cancels cooperative loops, and joins with a short bounded wait (~45 ms), detaching if a bounded network call is still in flight so UI shutdown/restart never blocks; detached workers cannot emit stale events because of the cancel flag and generation envelope.
-- Limitation: live mode uses polling rather than `/api/event` SSE, does not create new sessions if the server has none, and was not run against a live OpenCode server in this environment.
+- Limitation: live mode uses polling rather than `/api/event` SSE; create/delete-session and create-project commands are covered by mock HTTP server tests rather than a live OpenCode server in this environment, and deleting a live session relies on the server's `DELETE /api/session/{id}` semantics for stopping any in-flight work.
 
 ## Capturing the matching visual-review state
 
@@ -312,7 +337,7 @@ decode PNG attachments into RSFusion's `RgbaImage`.
 
 ## Tests
 
-`cargo test` covers 126 headless tests, including targeted regressions for this pass:
+`cargo test` covers 153 headless tests, including targeted regressions for this pass:
 - text wrapping, long unbreakable words, UTF-8/emoji boundaries, code wrapping,
   char hit mapping, ellipsis;
 - markdown parsing (fences/unclosed fences, headings, lists, quotes, inline
@@ -373,7 +398,16 @@ decode PNG attachments into RSFusion's `RgbaImage`.
   capture of emitted FollowBottomChanged/EditPrompt/Reload actions without any
   mpsc channel, and a runner `flush_view_public` integration test proving
   deferred input and draw-time FollowBottomChanged events update the native
-  Jump-to-latest button visibility only after the FIFO queue drains and flushes.
+  Jump-to-latest button visibility only after the FIFO queue drains and flushes;
+- generic context menus and project/session management: XML menu/table wiring
+  through `DummyBackend` event dispatch and `MenuWhen::Row` filtering, demo
+  create session from row/empty/current project/fallback plus immediate send and
+  streamed reply, delete selected/non-selected/filtered/last session with
+  generation cancel and Empty header/conversation state, pure
+  `project_seed_from_directory` helper, zero-session project persistence and
+  creation of a session inside it, dialog cancellation no-op, live command and
+  failure reconciliation, missing-source no-ops, and mock HTTP server worker
+  tests for create/delete session and open-project commands.
 
 `cargo clippy --all-targets` is clean for this crate (the only warning is the
 upstream `net-trust` deprecated `rustls::crypto::ring::default_provider` call).

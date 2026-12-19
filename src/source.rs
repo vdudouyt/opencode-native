@@ -14,9 +14,10 @@ use opencode_kit::model::{Message, parse_messages, parse_sessions, parse_wire_pa
 use opencode_kit::wire_error::WireError;
 
 use crate::state::{
-    DeltaKind, SessionSeed, SourceCommand, SourceEvent, SourceMessage, SourceMode,
-    assistant_reply_state, last_user_message_id, now_ms, redacted_origin, relative_time_label,
-    snapshot_messages, snapshots_transcript_signature,
+    DeltaKind, ProjectSeed, SessionSeed, SourceCommand, SourceEvent, SourceMessage, SourceMode,
+    assistant_reply_state, last_user_message_id, normalize_project_directory, now_ms,
+    project_name_from_directory, redacted_origin, relative_time_label, snapshot_messages,
+    snapshots_transcript_signature,
 };
 
 const DEMO_CONVERSATION: &[u8] = include_bytes!("../assets/demo_mock.json");
@@ -235,6 +236,7 @@ pub fn spawn_source(
                 SourceEvent::FallbackToDemo { reason: message }
             } else {
                 SourceEvent::Error {
+                    token: None,
                     context: "Worker".into(),
                     message,
                     fatal: true,
@@ -327,6 +329,7 @@ pub fn demo_sessions() -> Result<Vec<SessionSeed>, String> {
 }
 
 struct DemoStream {
+    token: u64,
     session_id: String,
     message_id: String,
     chunks: Vec<String>,
@@ -335,8 +338,15 @@ struct DemoStream {
 }
 
 impl DemoStream {
-    fn new(session_id: String, message_id: String, chunks: Vec<String>, delay: Duration) -> Self {
+    fn new(
+        token: u64,
+        session_id: String,
+        message_id: String,
+        chunks: Vec<String>,
+        delay: Duration,
+    ) -> Self {
         Self {
+            token,
             session_id,
             message_id,
             chunks,
@@ -347,6 +357,7 @@ impl DemoStream {
 
     fn initial() -> Self {
         Self::new(
+            0,
             DEMO_SESSION_ID.into(),
             DEMO_STREAM_MESSAGE_ID.into(),
             INITIAL_STREAM_CHUNKS
@@ -392,6 +403,7 @@ fn emit_demo_initial(
             SourceEvent::Initial {
                 mode: SourceMode::Demo,
                 sessions,
+                projects: Vec::new(),
                 status:
                     "Demo workspace loaded — fixtures parsed on the worker thread with opencode-kit"
                         .into(),
@@ -402,6 +414,7 @@ fn emit_demo_initial(
             cancel,
             generation,
             SourceEvent::Error {
+                token: None,
                 context: "Demo fixture".into(),
                 message: err,
                 fatal: true,
@@ -432,6 +445,7 @@ fn run_demo(
             if stream.next < stream.chunks.len() {
                 let chunk = stream.chunks[stream.next].clone();
                 let ev = SourceEvent::AssistantDelta {
+                    token: stream.token,
                     session_id: stream.session_id.clone(),
                     message_id: stream.message_id.clone(),
                     kind: DeltaKind::Text,
@@ -445,6 +459,7 @@ fn run_demo(
             } else {
                 let done = active.take().expect("active stream");
                 let ev = SourceEvent::AssistantDone {
+                    token: done.token,
                     session_id: done.session_id,
                     message_id: Some(done.message_id),
                     cancelled: false,
@@ -465,14 +480,34 @@ fn run_demo(
         };
         match cmd_rx.recv_timeout(wait) {
             Ok(SourceCommand::SendPrompt {
+                token,
                 session_id,
                 assistant_id,
                 text,
                 ..
             }) => {
+                // Never replace an active demo stream silently: terminate it
+                // first with its own token so the UI can reject late events.
+                if let Some(previous) = active.take()
+                    && !emit(
+                        &tx,
+                        &cancel,
+                        generation,
+                        SourceEvent::AssistantDone {
+                            token: previous.token,
+                            session_id: previous.session_id,
+                            message_id: Some(previous.message_id),
+                            cancelled: true,
+                            error: None,
+                        },
+                    )
+                {
+                    return;
+                }
                 let message_id = assistant_id.unwrap_or_else(|| "msg_demo_reply".into());
                 let chunks = demo_reply_chunks(&text);
                 active = Some(DemoStream::new(
+                    token,
                     session_id,
                     message_id,
                     chunks,
@@ -483,44 +518,39 @@ fn run_demo(
                     &cancel,
                     generation,
                     SourceEvent::Status {
+                        token: Some(token),
                         message: "Demo reply streaming…".into(),
                     },
                 );
             }
-            Ok(SourceCommand::Cancel { session_id }) => {
-                if let Some(stream) = active.take() {
-                    if stream.session_id == session_id {
+            Ok(SourceCommand::Cancel { token, session_id }) => {
+                let matches_active = active
+                    .as_ref()
+                    .is_some_and(|stream| stream.session_id == session_id && stream.token == token);
+                if matches_active {
+                    if let Some(stream) = active.take() {
                         let _ = emit(
                             &tx,
                             &cancel,
                             generation,
                             SourceEvent::AssistantDone {
+                                token: stream.token,
                                 session_id: stream.session_id,
                                 message_id: Some(stream.message_id),
                                 cancelled: true,
                                 error: None,
                             },
                         );
-                    } else {
-                        active = Some(stream);
-                        let _ = emit(
-                            &tx,
-                            &cancel,
-                            generation,
-                            SourceEvent::AssistantDone {
-                                session_id,
-                                message_id: None,
-                                cancelled: true,
-                                error: None,
-                            },
-                        );
                     }
                 } else {
+                    // A stale cancel for an old token must not disturb a newer
+                    // stream; acknowledge only the requested token.
                     let _ = emit(
                         &tx,
                         &cancel,
                         generation,
                         SourceEvent::AssistantDone {
+                            token,
                             session_id,
                             message_id: None,
                             cancelled: true,
@@ -530,6 +560,22 @@ fn run_demo(
                 }
             }
             Ok(SourceCommand::Refresh { .. }) => {
+                if let Some(previous) = active.take()
+                    && !emit(
+                        &tx,
+                        &cancel,
+                        generation,
+                        SourceEvent::AssistantDone {
+                            token: previous.token,
+                            session_id: previous.session_id,
+                            message_id: Some(previous.message_id),
+                            cancelled: true,
+                            error: None,
+                        },
+                    )
+                {
+                    return;
+                }
                 active = Some(DemoStream::initial());
                 if !emit_demo_initial(&tx, &cancel, generation) {
                     return;
@@ -541,9 +587,20 @@ fn run_demo(
                     &cancel,
                     generation,
                     SourceEvent::Status {
+                        token: None,
                         message: format!("Session {session_id} is already loaded (demo)"),
                     },
                 );
+            }
+            Ok(SourceCommand::CreateSession { .. }) | Ok(SourceCommand::CreateProject { .. }) => {
+                // Demo creates sessions/projects locally on the UI thread.
+            }
+            Ok(SourceCommand::DeleteSession { session_id }) => {
+                // Demo deletion is local; still stop a matching demo stream if
+                // one was requested through the worker.
+                if active.as_ref().is_some_and(|s| s.session_id == session_id) {
+                    active = None;
+                }
             }
             Ok(SourceCommand::Shutdown) => return,
             Err(RecvTimeoutError::Timeout) => {}
@@ -555,6 +612,7 @@ fn run_demo(
 // ── Live source ───────────────────────────────────────────────────────────
 
 struct LivePoll {
+    token: u64,
     session_id: String,
     /// Explicit user prompt id used as the anchor for assistant replies. `None`
     /// only when no id could be recorded, in which case the last user message
@@ -571,13 +629,82 @@ struct LivePoll {
 }
 
 fn project_name(directory: &str) -> String {
-    let trimmed = directory.trim_end_matches(['/', '\\']);
-    trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Workspace")
-        .to_string()
+    project_name_from_directory(directory)
+}
+
+fn project_seeds_from_server(projects: &[opencode_kit::model::Project]) -> Vec<ProjectSeed> {
+    let mut out: Vec<ProjectSeed> = Vec::new();
+    for project in projects {
+        let directory = normalize_project_directory(&project.directory);
+        if directory.is_empty() {
+            continue;
+        }
+        let name = if project.name.trim().is_empty() {
+            project_name(&directory)
+        } else {
+            project.name.trim().to_string()
+        };
+        if out
+            .iter()
+            .any(|seed| seed.name == name && seed.directory == directory)
+        {
+            continue;
+        }
+        out.push(ProjectSeed { name, directory });
+    }
+    out
+}
+
+/// Project listing uses the same bounded timeout policy as the session list
+/// instead of Server::projects' default write/read deadline.
+fn list_live_projects(server: &Server) -> Vec<ProjectSeed> {
+    server
+        .get_within("/api/project", LIVE_LIST_TIMEOUT)
+        .map(|value| {
+            let projects = opencode_kit::model::parse_projects(&value);
+            project_seeds_from_server(&projects)
+        })
+        .unwrap_or_default()
+}
+
+fn live_session_seed_from_info(
+    info: &opencode_kit::model::SessionInfo,
+    requested_project: &str,
+    requested_directory: &str,
+    now: i64,
+) -> SessionSeed {
+    let directory = if info.directory.as_str().is_empty() {
+        requested_directory.to_string()
+    } else {
+        info.directory.as_str().to_string()
+    };
+    let project = if requested_project.trim().is_empty() {
+        project_name(&directory)
+    } else {
+        requested_project.to_string()
+    };
+    let title = if info.title.trim().is_empty() {
+        "New session".to_string()
+    } else {
+        info.title.to_string()
+    };
+    SessionSeed {
+        id: info.id.as_str().to_string(),
+        title,
+        project,
+        directory,
+        model: info
+            .model
+            .as_deref()
+            .map(|m| m.display())
+            .unwrap_or_else(|| "Default model".into()),
+        updated_label: "now".into(),
+        updated_ms: now,
+        messages: Vec::new(),
+        loaded: true,
+        live: true,
+        snapshots: None,
+    }
 }
 
 fn wire_error_text(err: &WireError) -> String {
@@ -876,6 +1003,7 @@ fn emit_connect_failure(
     let event = match failure {
         ConnectFailure::FallbackDemo => SourceEvent::FallbackToDemo { reason: message },
         ConnectFailure::Fatal => SourceEvent::Error {
+            token: None,
             context: "Connect".into(),
             message,
             fatal: true,
@@ -951,6 +1079,10 @@ fn connect_live(
         .filter(|id| sessions.iter().any(|s| s.id == *id))
         .map(str::to_owned)
         .or_else(|| sessions.first().map(|s| s.id.clone()));
+    let projects = list_live_projects(&server);
+    if cancel.load(Ordering::SeqCst) {
+        return None;
+    }
     let mut load_error = None;
     if let Some(id) = load_id {
         if cancel.load(Ordering::SeqCst) {
@@ -994,6 +1126,7 @@ fn connect_live(
                 base: redacted_origin(&base),
             },
             sessions,
+            projects,
             status,
         },
     ) {
@@ -1053,6 +1186,7 @@ fn poll_live_once(
             cancel,
             generation,
             SourceEvent::AssistantDone {
+                token: active.token,
                 session_id,
                 message_id: reply_id,
                 cancelled: false,
@@ -1079,6 +1213,7 @@ fn poll_live_once(
                     cancel,
                     generation,
                     SourceEvent::TranscriptLoaded {
+                        token: Some(active.token),
                         session_id: session_id.clone(),
                         messages: messages.clone(),
                         snapshots: Some(snapshots),
@@ -1131,6 +1266,7 @@ fn poll_live_once(
                             cancel,
                             generation,
                             SourceEvent::AssistantDone {
+                                token: active.token,
                                 session_id,
                                 message_id: Some(assistant_id),
                                 cancelled: false,
@@ -1150,6 +1286,7 @@ fn poll_live_once(
                     cancel,
                     generation,
                     SourceEvent::AssistantDone {
+                        token: active.token,
                         session_id,
                         message_id: reply_id,
                         cancelled: false,
@@ -1167,6 +1304,7 @@ fn poll_live_once(
                 cancel,
                 generation,
                 SourceEvent::Error {
+                    token: Some(active.token),
                     context: "Refresh session".into(),
                     message: err,
                     fatal: false,
@@ -1179,6 +1317,7 @@ fn poll_live_once(
                     cancel,
                     generation,
                     SourceEvent::AssistantDone {
+                        token: active.token,
                         session_id,
                         message_id: reply_id,
                         cancelled: false,
@@ -1196,8 +1335,48 @@ fn poll_live_once(
 }
 
 struct SettledRefresh {
+    token: u64,
     session_id: String,
     at: Instant,
+}
+
+/// Terminate an in-flight live poll before starting a new prompt or
+/// reconnecting. Emits a deferred cancelled AssistantDone for the previous
+/// session so the UI/generation lifecycle is never silently overwritten.
+fn terminate_live_poll(
+    server: Option<&Server>,
+    poll: &mut Option<LivePoll>,
+    settled_refresh: &mut Option<SettledRefresh>,
+    tx: &rsfusion::mpsc::Sender<SourceMessage>,
+    cancel: &AtomicBool,
+    generation: u64,
+) -> bool {
+    let Some(previous) = poll.take() else {
+        return true;
+    };
+    if settled_refresh
+        .as_ref()
+        .is_some_and(|refresh| refresh.session_id == previous.session_id)
+    {
+        *settled_refresh = None;
+    }
+    if let Some(srv) = server
+        && let Some(segment) = encode_path_segment(&previous.session_id)
+    {
+        let _ = srv.stop(&segment);
+    }
+    emit(
+        tx,
+        cancel,
+        generation,
+        SourceEvent::AssistantDone {
+            token: previous.token,
+            session_id: previous.session_id,
+            message_id: previous.reply_message_id,
+            cancelled: true,
+            error: None,
+        },
+    )
 }
 
 fn run_live(
@@ -1279,6 +1458,7 @@ fn run_live(
                             &cancel,
                             generation,
                             SourceEvent::TranscriptLoaded {
+                                token: Some(refresh.token),
                                 session_id: refresh.session_id,
                                 messages,
                                 snapshots: Some(snapshots),
@@ -1294,6 +1474,7 @@ fn run_live(
                             &cancel,
                             generation,
                             SourceEvent::Error {
+                                token: Some(refresh.token),
                                 context: "Refresh session".into(),
                                 message,
                                 fatal: false,
@@ -1358,6 +1539,7 @@ fn run_live(
                             &cancel,
                             generation,
                             SourceEvent::TranscriptLoaded {
+                                token: None,
                                 session_id,
                                 messages,
                                 snapshots: Some(snapshots),
@@ -1381,6 +1563,7 @@ fn run_live(
                 }
             }
             Ok(SourceCommand::SendPrompt {
+                token,
                 session_id,
                 user_id,
                 assistant_id,
@@ -1392,6 +1575,7 @@ fn run_live(
                         &cancel,
                         generation,
                         SourceEvent::AssistantDone {
+                            token,
                             session_id,
                             message_id: assistant_id,
                             cancelled: false,
@@ -1406,6 +1590,7 @@ fn run_live(
                         &cancel,
                         generation,
                         SourceEvent::AssistantDone {
+                            token,
                             session_id,
                             message_id: assistant_id,
                             cancelled: false,
@@ -1419,7 +1604,18 @@ fn run_live(
                     text,
                     ..Default::default()
                 };
-                // A new prompt supersedes any delayed post-cancel refresh.
+                // Never overwrite an active poll silently: stop it and emit a
+                // cancelled AssistantDone before starting the new prompt.
+                if !terminate_live_poll(
+                    Some(srv),
+                    &mut poll,
+                    &mut settled_refresh,
+                    &tx,
+                    &cancel,
+                    generation,
+                ) {
+                    return;
+                }
                 settled_refresh = None;
                 let sent = srv.send(&segment, &prompt);
                 if cancel.load(Ordering::SeqCst) {
@@ -1435,6 +1631,7 @@ fn run_live(
                             &cancel,
                             generation,
                             SourceEvent::LivePromptAccepted {
+                                token,
                                 session_id: session_id.clone(),
                                 message_id: Some(echo_id.clone()),
                             },
@@ -1442,6 +1639,7 @@ fn run_live(
                             return;
                         }
                         poll = Some(LivePoll {
+                            token,
                             session_id,
                             after_message_id: Some(echo_id),
                             started: Instant::now(),
@@ -1457,6 +1655,7 @@ fn run_live(
                             &cancel,
                             generation,
                             SourceEvent::AssistantDone {
+                                token,
                                 session_id,
                                 message_id: assistant_id,
                                 cancelled: false,
@@ -1466,13 +1665,14 @@ fn run_live(
                     }
                 }
             }
-            Ok(SourceCommand::Cancel { session_id }) => {
+            Ok(SourceCommand::Cancel { token, session_id }) => {
                 let Some(srv) = server.as_ref() else {
                     let _ = emit(
                         &tx,
                         &cancel,
                         generation,
                         SourceEvent::CancelFailed {
+                            token,
                             session_id,
                             message: "Not connected — cannot stop the session.".into(),
                         },
@@ -1485,28 +1685,56 @@ fn run_live(
                         &cancel,
                         generation,
                         SourceEvent::CancelFailed {
+                            token,
                             session_id,
                             message: "Invalid session id.".into(),
                         },
                     );
                     continue;
                 };
+                if poll
+                    .as_ref()
+                    .is_some_and(|p| p.session_id == session_id && p.token != token)
+                {
+                    // Stale cancel for an old token must not stop a newer poll
+                    // in the same session; acknowledge only the requested token.
+                    let _ = emit(
+                        &tx,
+                        &cancel,
+                        generation,
+                        SourceEvent::AssistantDone {
+                            token,
+                            session_id,
+                            message_id: None,
+                            cancelled: true,
+                            error: None,
+                        },
+                    );
+                    continue;
+                }
                 let stopped = srv.stop(&segment);
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
                 match stopped {
                     Ok(Some(true)) => {
-                        let reply_id = poll
+                        let active_matches = poll
                             .as_ref()
-                            .filter(|p| p.session_id == session_id)
-                            .and_then(|p| p.reply_message_id.clone());
-                        poll = None;
+                            .is_some_and(|p| p.session_id == session_id && p.token == token);
+                        let reply_id = if active_matches {
+                            poll.as_ref().and_then(|p| p.reply_message_id.clone())
+                        } else {
+                            None
+                        };
+                        if active_matches {
+                            poll = None;
+                        }
                         if !emit(
                             &tx,
                             &cancel,
                             generation,
                             SourceEvent::AssistantDone {
+                                token,
                                 session_id: session_id.clone(),
                                 message_id: reply_id,
                                 cancelled: true,
@@ -1518,6 +1746,7 @@ fn run_live(
                         // Do not race an immediate stale refresh: schedule a
                         // settled read after the server has finalized the stop.
                         settled_refresh = Some(SettledRefresh {
+                            token,
                             session_id,
                             at: Instant::now() + SETTLED_REFRESH_DELAY,
                         });
@@ -1536,6 +1765,7 @@ fn run_live(
                             &cancel,
                             generation,
                             SourceEvent::CancelFailed {
+                                token,
                                 session_id,
                                 message,
                             },
@@ -1547,6 +1777,7 @@ fn run_live(
                             &cancel,
                             generation,
                             SourceEvent::CancelFailed {
+                                token,
                                 session_id,
                                 message: wire_error_text(&err),
                             },
@@ -1555,7 +1786,16 @@ fn run_live(
                 }
             }
             Ok(SourceCommand::Refresh { selected }) => {
-                poll = None;
+                if !terminate_live_poll(
+                    server.as_ref(),
+                    &mut poll,
+                    &mut settled_refresh,
+                    &tx,
+                    &cancel,
+                    generation,
+                ) {
+                    return;
+                }
                 settled_refresh = None;
                 if manage_local {
                     match ensure_local_server(&base, &tx, generation, &cancel) {
@@ -1590,6 +1830,231 @@ fn run_live(
                         &cancel,
                         ConnectFailure::Fatal,
                     );
+                }
+            }
+            Ok(SourceCommand::CreateSession { project, directory }) => {
+                let Some(srv) = server.as_ref() else {
+                    let _ = emit(
+                        &tx,
+                        &cancel,
+                        generation,
+                        SourceEvent::SessionCreateFailed {
+                            message: "Not connected — cannot create a session.".into(),
+                        },
+                    );
+                    continue;
+                };
+                let created = srv.create_session(&directory);
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                match created {
+                    Ok(info) => {
+                        let seed =
+                            live_session_seed_from_info(&info, &project, &directory, now_ms());
+                        let status = format!("Created session in {}", seed.project);
+                        if !emit(
+                            &tx,
+                            &cancel,
+                            generation,
+                            SourceEvent::SessionCreated {
+                                session: seed,
+                                status,
+                            },
+                        ) {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &tx,
+                            &cancel,
+                            generation,
+                            SourceEvent::SessionCreateFailed {
+                                message: wire_error_text(&err),
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(SourceCommand::DeleteSession { session_id }) => {
+                let Some(srv) = server.as_ref() else {
+                    let _ = emit(
+                        &tx,
+                        &cancel,
+                        generation,
+                        SourceEvent::SessionDeleteFailed {
+                            session_id,
+                            message: "Not connected — cannot delete the session.".into(),
+                        },
+                    );
+                    continue;
+                };
+                let Some(segment) = encode_path_segment(&session_id) else {
+                    let _ = emit(
+                        &tx,
+                        &cancel,
+                        generation,
+                        SourceEvent::SessionDeleteFailed {
+                            session_id,
+                            message: "Invalid session id.".into(),
+                        },
+                    );
+                    continue;
+                };
+                let deleted = srv.delete_session(&segment);
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                match deleted {
+                    Ok(()) => {
+                        if poll
+                            .as_ref()
+                            .is_some_and(|active| active.session_id == session_id)
+                        {
+                            poll = None;
+                        }
+                        if settled_refresh
+                            .as_ref()
+                            .is_some_and(|refresh| refresh.session_id == session_id)
+                        {
+                            settled_refresh = None;
+                        }
+                        if !emit(
+                            &tx,
+                            &cancel,
+                            generation,
+                            SourceEvent::SessionDeleted {
+                                session_id,
+                                status: "Session deleted".into(),
+                            },
+                        ) {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &tx,
+                            &cancel,
+                            generation,
+                            SourceEvent::SessionDeleteFailed {
+                                session_id,
+                                message: wire_error_text(&err),
+                            },
+                        );
+                    }
+                }
+            }
+            Ok(SourceCommand::CreateProject { name, directory }) => {
+                let Some(srv) = server.as_ref() else {
+                    let _ = emit(
+                        &tx,
+                        &cancel,
+                        generation,
+                        SourceEvent::ProjectCreateFailed {
+                            message: "Not connected — cannot create a project.".into(),
+                        },
+                    );
+                    continue;
+                };
+                let opened = srv.open_project(&directory);
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                match opened {
+                    Ok((location, server_projects)) => {
+                        let mut projects = project_seeds_from_server(&server_projects);
+                        let resolved_directory = [
+                            location.canonical.as_str(),
+                            location.project_directory.as_str(),
+                            location.directory.as_str(),
+                            directory.as_str(),
+                        ]
+                        .into_iter()
+                        .map(normalize_project_directory)
+                        .find(|candidate| !candidate.is_empty())
+                        .unwrap_or_default();
+                        let resolved_basename = project_name_from_directory(&resolved_directory);
+                        let resolved_name =
+                            if resolved_basename == "Workspace" && !name.trim().is_empty() {
+                                name.trim().to_string()
+                            } else {
+                                resolved_basename
+                            };
+                        let fallback = ProjectSeed {
+                            name: resolved_name,
+                            directory: resolved_directory.clone(),
+                        };
+                        let resolved_keys = [
+                            normalize_project_directory(&location.directory),
+                            normalize_project_directory(&location.canonical),
+                            normalize_project_directory(&location.project_directory),
+                            normalize_project_directory(&resolved_directory),
+                        ]
+                        .into_iter()
+                        .filter(|key| !key.is_empty())
+                        .collect::<Vec<_>>();
+                        let project = server_projects
+                            .iter()
+                            .find(|project| {
+                                !location.project_id.is_empty() && project.id == location.project_id
+                            })
+                            .or_else(|| {
+                                server_projects.iter().find(|project| {
+                                    let dir = normalize_project_directory(&project.directory);
+                                    !dir.is_empty() && resolved_keys.contains(&dir)
+                                })
+                            })
+                            .and_then(|project| {
+                                project_seeds_from_server(std::slice::from_ref(project))
+                                    .into_iter()
+                                    .next()
+                            })
+                            .or_else(|| {
+                                projects
+                                    .iter()
+                                    .find(|project| {
+                                        let dir = normalize_project_directory(&project.directory);
+                                        !dir.is_empty() && resolved_keys.contains(&dir)
+                                    })
+                                    .cloned()
+                            })
+                            .unwrap_or(fallback);
+                        if !projects.iter().any(|candidate| {
+                            normalize_project_directory(&candidate.directory)
+                                == normalize_project_directory(&project.directory)
+                        }) {
+                            projects.push(project.clone());
+                        }
+                        let sessions = list_live_sessions(srv).ok();
+                        if cancel.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let status = format!("Project ready: {}", project.name);
+                        if !emit(
+                            &tx,
+                            &cancel,
+                            generation,
+                            SourceEvent::ProjectCreated {
+                                project,
+                                projects,
+                                sessions,
+                                status,
+                            },
+                        ) {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = emit(
+                            &tx,
+                            &cancel,
+                            generation,
+                            SourceEvent::ProjectCreateFailed {
+                                message: wire_error_text(&err),
+                            },
+                        );
+                    }
                 }
             }
             Ok(SourceCommand::Shutdown) => return,
@@ -1629,11 +2094,7 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, Message::Assistant(a) if a.has_error()))
         );
-        assert!(
-            !messages
-                .iter()
-                .any(|m| matches!(m, Message::Compaction(_)))
-        );
+        assert!(!messages.iter().any(|m| matches!(m, Message::Compaction(_))));
         assert!(messages.iter().any(|m| matches!(
             m,
             Message::Notice(n) if matches!(&n.kind, opencode_kit::model::NoticeKind::Text(t) if t == "Everything is ready for review.")
@@ -1845,10 +2306,8 @@ mod tests {
         std::fs::write(&path_cli, b"#!/bin/sh\n").unwrap();
         std::fs::write(&home_cli, b"#!/bin/sh\n").unwrap();
 
-        let from_path = search_opencode_cli_in(
-            Some(path_bin.as_os_str()),
-            Some(&root.join("empty-home")),
-        );
+        let from_path =
+            search_opencode_cli_in(Some(path_bin.as_os_str()), Some(&root.join("empty-home")));
         assert_eq!(from_path.as_deref(), Some(path_cli.as_path()));
         let from_home = search_opencode_cli_in(None, Some(&root.join("home")));
         assert_eq!(from_home.as_deref(), Some(home_cli.as_path()));
@@ -1861,6 +2320,7 @@ mod tests {
         let (tx, rx) = rsfusion::mpsc::channel::<SourceMessage>();
         let cancel = AtomicBool::new(false);
         let mut active = LivePoll {
+            token: 1,
             session_id: "ses_timeout".into(),
             after_message_id: None,
             started: Instant::now() - LIVE_POLL_TIMEOUT - Duration::from_secs(1),
@@ -1889,6 +2349,7 @@ mod tests {
         // Even an immediately failing load path ends a timed-out poll.
         let (tx2, rx2) = rsfusion::mpsc::channel::<SourceMessage>();
         let mut active2 = LivePoll {
+            token: 2,
             session_id: "ses_timeout".into(),
             after_message_id: None,
             started: Instant::now() - Duration::from_secs(130),
@@ -2086,6 +2547,7 @@ mod tests {
         assert_eq!(initial.generation, handle.generation());
         handle
             .send(SourceCommand::Cancel {
+                token: 1,
                 session_id: "ses_mock".into(),
             })
             .unwrap();
@@ -2219,6 +2681,7 @@ mod tests {
         }
         handle
             .send(SourceCommand::Cancel {
+                token: 1,
                 session_id: "ses_mock".into(),
             })
             .unwrap();
@@ -2244,6 +2707,231 @@ mod tests {
         };
         assert!(done_at.elapsed() >= Duration::from_millis(200));
         assert!(refreshed.contains("Stopped"));
+        drop(handle);
+    }
+
+    #[test]
+    fn live_worker_handles_create_delete_session_and_create_project_commands() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_writer = Arc::clone(&seen);
+        let server = MockServer::start(move |req| {
+            seen_writer.lock().unwrap().push(req.to_string());
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /api/session?") {
+                (
+                    200,
+                    r#"{"data":[{"id":"ses_mock","title":"Mock","location":{"directory":"/tmp/mock"},"time":{"created":1,"updated":2},"model":{"id":"mock-model","providerID":"p"}}]}"#.into(),
+                    Duration::ZERO,
+                )
+            } else if first.starts_with("GET /api/project") {
+                (
+                    200,
+                    r#"{"data":[{"id":"proj_mock","name":"mock","worktree":"/tmp/mock","time":{"active":10}},{"id":"proj_new","name":"newproj","worktree":"/tmp/newproj","time":{"active":11}}]}"#.into(),
+                    Duration::ZERO,
+                )
+            } else if first.starts_with("GET /api/location") {
+                (
+                    200,
+                    r#"{"data":{"directory":"/tmp/newproj","project":{"id":"proj_new","directory":"/tmp/newproj","canonical":"/tmp/newproj"}}}"#.into(),
+                    Duration::ZERO,
+                )
+            } else if first.starts_with("POST /api/session ") {
+                (
+                    200,
+                    r#"{"data":{"id":"ses_created","title":"Fresh session","location":{"directory":"/tmp/mock"},"time":{"created":100,"updated":200},"model":{"id":"m","providerID":"p"}}}"#.into(),
+                    Duration::ZERO,
+                )
+            } else if first.starts_with("DELETE /api/session/ses_created") {
+                (200, "{}".into(), Duration::ZERO)
+            } else if first.contains("/message?") {
+                (200, r#"{"data":[]}"#.into(), Duration::ZERO)
+            } else {
+                (200, "{}".into(), Duration::ZERO)
+            }
+        });
+        let (tx, rx) = rsfusion::mpsc::channel::<SourceMessage>();
+        let handle = spawn_source(
+            SourceMode::Live {
+                base: server.base.clone(),
+            },
+            tx,
+        )
+        .expect("live worker");
+        let initial = loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("initial");
+            if let SourceEvent::Initial { projects, .. } = &msg.event {
+                assert!(projects.iter().any(|p| p.directory == "/tmp/mock"));
+                break msg;
+            }
+        };
+        assert_eq!(initial.generation, handle.generation());
+
+        handle
+            .send(SourceCommand::CreateSession {
+                project: "mock".into(),
+                directory: "/tmp/mock".into(),
+            })
+            .unwrap();
+        let created = loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("session created");
+            if let SourceEvent::SessionCreated { session, status } = msg.event {
+                break (session, status);
+            }
+        };
+        assert_eq!(created.0.id, "ses_created");
+        assert_eq!(created.0.title, "Fresh session");
+        assert_eq!(created.0.project, "mock");
+        assert_eq!(created.0.directory, "/tmp/mock");
+        assert!(created.0.loaded && created.0.live);
+        assert!(created.1.contains("Created session"));
+
+        handle
+            .send(SourceCommand::DeleteSession {
+                session_id: "ses_created".into(),
+            })
+            .unwrap();
+        let deleted = loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("session deleted");
+            if let SourceEvent::SessionDeleted { session_id, status } = msg.event {
+                break (session_id, status);
+            }
+        };
+        assert_eq!(deleted.0, "ses_created");
+        assert!(deleted.1.contains("deleted"));
+
+        handle
+            .send(SourceCommand::CreateProject {
+                name: "newproj".into(),
+                directory: "/tmp/newproj".into(),
+            })
+            .unwrap();
+        let project_event = loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("project created");
+            if let SourceEvent::ProjectCreated {
+                project,
+                projects,
+                sessions,
+                status,
+            } = msg.event
+            {
+                break (project, projects, sessions, status);
+            }
+        };
+        assert_eq!(project_event.0.name, "newproj");
+        assert_eq!(project_event.0.directory, "/tmp/newproj");
+        assert!(
+            project_event
+                .1
+                .iter()
+                .any(|p| p.name == "newproj" && p.directory == "/tmp/newproj")
+        );
+        assert!(
+            project_event
+                .2
+                .as_ref()
+                .is_some_and(|sessions| sessions.iter().any(|s| s.id == "ses_mock"))
+        );
+        assert!(project_event.3.contains("newproj"));
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|req| { req.starts_with("POST /api/session ") && req.contains("/tmp/mock") })
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|req| req.starts_with("DELETE /api/session/ses_created"))
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|req| { req.starts_with("GET /api/location") && req.contains("newproj") })
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn live_worker_reports_create_delete_and_project_failures() {
+        let server = MockServer::start(|req| {
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /api/session?") {
+                (
+                    200,
+                    r#"{"data":[{"id":"ses_mock","title":"Mock","location":{"directory":"/tmp/mock"},"time":{"created":1,"updated":2}}]}"#.into(),
+                    Duration::ZERO,
+                )
+            } else if first.starts_with("GET /api/project") {
+                (200, r#"{"data":[]}"#.into(), Duration::ZERO)
+            } else if first.starts_with("POST /api/session ") {
+                (500, r#"{"message":"create denied"}"#.into(), Duration::ZERO)
+            } else if first.starts_with("DELETE /api/session/ses_mock") {
+                (500, r#"{"message":"delete denied"}"#.into(), Duration::ZERO)
+            } else if first.starts_with("GET /api/location") {
+                (
+                    500,
+                    r#"{"message":"location denied"}"#.into(),
+                    Duration::ZERO,
+                )
+            } else if first.contains("/message?") {
+                (200, r#"{"data":[]}"#.into(), Duration::ZERO)
+            } else {
+                (200, "{}".into(), Duration::ZERO)
+            }
+        });
+        let (tx, rx) = rsfusion::mpsc::channel::<SourceMessage>();
+        let handle = spawn_source(
+            SourceMode::Live {
+                base: server.base.clone(),
+            },
+            tx,
+        )
+        .expect("live worker");
+        loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("initial");
+            if matches!(msg.event, SourceEvent::Initial { .. }) {
+                break;
+            }
+        }
+        handle
+            .send(SourceCommand::CreateSession {
+                project: "p".into(),
+                directory: "/tmp/p".into(),
+            })
+            .unwrap();
+        let create_err = loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("create failure");
+            if let SourceEvent::SessionCreateFailed { message } = msg.event {
+                break message;
+            }
+        };
+        assert!(!create_err.is_empty());
+        handle
+            .send(SourceCommand::DeleteSession {
+                session_id: "ses_mock".into(),
+            })
+            .unwrap();
+        let delete_err = loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("delete failure");
+            if let SourceEvent::SessionDeleteFailed { message, .. } = msg.event {
+                break message;
+            }
+        };
+        assert!(!delete_err.is_empty());
+        handle
+            .send(SourceCommand::CreateProject {
+                name: "p".into(),
+                directory: "/tmp/p".into(),
+            })
+            .unwrap();
+        let project_err = loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("project failure");
+            if let SourceEvent::ProjectCreateFailed { message } = msg.event {
+                break message;
+            }
+        };
+        assert!(!project_err.is_empty());
         drop(handle);
     }
 
@@ -2280,6 +2968,7 @@ mod tests {
         }
         handle
             .send(SourceCommand::SendPrompt {
+                token: 1,
                 session_id: "ses_mock".into(),
                 user_id: "msg_prompt_ascending".into(),
                 assistant_id: None,
@@ -2375,6 +3064,7 @@ mod tests {
         }
         handle
             .send(SourceCommand::SendPrompt {
+                token: 1,
                 session_id: "ses_mock".into(),
                 user_id: "msg_user".into(),
                 assistant_id: None,
@@ -2414,6 +3104,278 @@ mod tests {
         drop(handle);
     }
 
+    #[test]
+    fn demo_worker_terminates_replaced_streams_before_starting_new_prompt() {
+        let (tx, rx) = rsfusion::mpsc::channel::<SourceMessage>();
+        let handle = spawn_source(SourceMode::Demo, tx).expect("demo worker");
+        loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("initial");
+            if matches!(msg.event, SourceEvent::Initial { .. }) {
+                break;
+            }
+        }
+        handle
+            .send(SourceCommand::SendPrompt {
+                token: 1,
+                session_id: "ses_a".into(),
+                user_id: "u_a".into(),
+                assistant_id: Some("asst_a".into()),
+                text: "first".into(),
+            })
+            .unwrap();
+        let initial_done = loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("initial termination");
+            if let SourceEvent::AssistantDone {
+                token,
+                session_id,
+                message_id,
+                cancelled,
+                ..
+            } = msg.event
+            {
+                break (token, session_id, message_id, cancelled);
+            }
+        };
+        assert_eq!(initial_done.0, 0);
+        assert_eq!(initial_done.1, DEMO_SESSION_ID);
+        assert_eq!(initial_done.2.as_deref(), Some(DEMO_STREAM_MESSAGE_ID));
+        assert!(initial_done.3);
+
+        // Replace the still-active first prompt without an explicit Cancel:
+        // the worker must terminate A before starting B.
+        handle
+            .send(SourceCommand::SendPrompt {
+                token: 2,
+                session_id: "ses_b".into(),
+                user_id: "u_b".into(),
+                assistant_id: Some("asst_b".into()),
+                text: "second".into(),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_a_cancelled = false;
+        let mut saw_b_delta = false;
+        while Instant::now() < deadline && !(saw_a_cancelled && saw_b_delta) {
+            let Some(msg) = wait_message(&rx, Duration::from_millis(150)) else {
+                continue;
+            };
+            match msg.event {
+                SourceEvent::AssistantDone {
+                    token,
+                    session_id,
+                    message_id,
+                    cancelled: true,
+                    ..
+                } if session_id == "ses_a" => {
+                    assert_eq!(token, 1);
+                    assert_eq!(message_id.as_deref(), Some("asst_a"));
+                    assert!(!saw_b_delta, "B must not start before A terminates");
+                    saw_a_cancelled = true;
+                }
+                SourceEvent::AssistantDelta {
+                    token,
+                    session_id,
+                    message_id,
+                    ..
+                } if session_id == "ses_b" => {
+                    assert_eq!(token, 2);
+                    assert_eq!(message_id, "asst_b");
+                    saw_b_delta = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_a_cancelled, "replaced demo stream was not terminated");
+        assert!(saw_b_delta, "new demo prompt did not stream");
+        drop(handle);
+    }
+
+    #[test]
+    fn live_worker_terminates_active_poll_before_replacing_prompt() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_writer = Arc::clone(&seen);
+        let server = MockServer::start(move |req| {
+            seen_writer.lock().unwrap().push(req.to_string());
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /api/session?") {
+                (
+                    200,
+                    r#"{"data":[{"id":"ses_a","title":"A","location":{"directory":"/tmp/p"},"time":{"created":1,"updated":2}},{"id":"ses_b","title":"B","location":{"directory":"/tmp/p"},"time":{"created":1,"updated":2}}]}"#.into(),
+                    Duration::ZERO,
+                )
+            } else if first.starts_with("GET /api/project") {
+                (200, r#"{"data":[]}"#.into(), Duration::ZERO)
+            } else if first.starts_with("POST /api/session/ses_a/interrupt") {
+                (200, r#"{"interrupted":true}"#.into(), Duration::ZERO)
+            } else if first.starts_with("POST /api/session/ses_a/prompt") {
+                (200, r#"{"data":{"id":"u_a"}}"#.into(), Duration::ZERO)
+            } else if first.starts_with("POST /api/session/ses_b/prompt") {
+                (200, r#"{"data":{"id":"u_b"}}"#.into(), Duration::ZERO)
+            } else if first.contains("/message?") {
+                (200, r#"{"data":[]}"#.into(), Duration::ZERO)
+            } else {
+                (200, "{}".into(), Duration::ZERO)
+            }
+        });
+        let (tx, rx) = rsfusion::mpsc::channel::<SourceMessage>();
+        let handle = spawn_source(
+            SourceMode::Live {
+                base: server.base.clone(),
+            },
+            tx,
+        )
+        .expect("live worker");
+        loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("initial");
+            if matches!(msg.event, SourceEvent::Initial { .. }) {
+                break;
+            }
+        }
+        handle
+            .send(SourceCommand::SendPrompt {
+                token: 1,
+                session_id: "ses_a".into(),
+                user_id: "u_a".into(),
+                assistant_id: None,
+                text: "first".into(),
+            })
+            .unwrap();
+        loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("accepted a");
+            if matches!(
+                msg.event,
+                SourceEvent::LivePromptAccepted {
+                    token: 1,
+                    ref session_id,
+                    ..
+                } if session_id == "ses_a"
+            ) {
+                break;
+            }
+        }
+        handle
+            .send(SourceCommand::SendPrompt {
+                token: 2,
+                session_id: "ses_b".into(),
+                user_id: "u_b".into(),
+                assistant_id: None,
+                text: "second".into(),
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_a_cancelled = false;
+        let mut saw_b_accepted = false;
+        while Instant::now() < deadline && !(saw_a_cancelled && saw_b_accepted) {
+            let Some(msg) = wait_message(&rx, Duration::from_millis(150)) else {
+                continue;
+            };
+            match msg.event {
+                SourceEvent::AssistantDone {
+                    token,
+                    session_id,
+                    cancelled: true,
+                    ..
+                } if session_id == "ses_a" => {
+                    assert_eq!(token, 1);
+                    assert!(!saw_b_accepted, "B must not start before A terminates");
+                    saw_a_cancelled = true;
+                }
+                SourceEvent::LivePromptAccepted {
+                    token,
+                    session_id,
+                    message_id,
+                    ..
+                } if session_id == "ses_b" => {
+                    assert_eq!(token, 2);
+                    assert_eq!(message_id.as_deref(), Some("u_b"));
+                    saw_b_accepted = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_a_cancelled, "replaced live poll was not terminated");
+        assert!(saw_b_accepted, "second live prompt was not accepted");
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|req| req.starts_with("POST /api/session/ses_a/interrupt")),
+            "active poll's session was not stopped"
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn live_create_project_uses_resolved_location_directory_and_project_identity() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_writer = Arc::clone(&seen);
+        let server = MockServer::start(move |req| {
+            seen_writer.lock().unwrap().push(req.to_string());
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /api/session?") {
+                (200, r#"{"data":[]}"#.into(), Duration::ZERO)
+            } else if first.starts_with("GET /api/project") {
+                (
+                    200,
+                    r#"{"data":[{"id":"proj_resolved","name":"resolved-project","worktree":"/tmp/resolved-dir","time":{"active":1}}]}"#.into(),
+                    Duration::ZERO,
+                )
+            } else if first.starts_with("GET /api/location") {
+                (
+                    200,
+                    r#"{"data":{"directory":"/tmp/resolved-dir","project":{"id":"proj_resolved","directory":"/tmp/resolved-dir","canonical":"/tmp/resolved-dir"}}}"#.into(),
+                    Duration::ZERO,
+                )
+            } else {
+                (200, "{}".into(), Duration::ZERO)
+            }
+        });
+        let (tx, rx) = rsfusion::mpsc::channel::<SourceMessage>();
+        let handle = spawn_source(
+            SourceMode::Live {
+                base: server.base.clone(),
+            },
+            tx,
+        )
+        .expect("live worker");
+        loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("initial");
+            if matches!(msg.event, SourceEvent::Initial { .. }) {
+                break;
+            }
+        }
+        handle
+            .send(SourceCommand::CreateProject {
+                name: "requested-alias".into(),
+                directory: "/tmp/requested-alias".into(),
+            })
+            .unwrap();
+        let (project, projects, status) = loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("project created");
+            if let SourceEvent::ProjectCreated {
+                project,
+                projects,
+                status,
+                ..
+            } = msg.event
+            {
+                break (project, projects, status);
+            }
+        };
+        assert_eq!(project.directory, "/tmp/resolved-dir");
+        assert_eq!(project.name, "resolved-project");
+        assert!(
+            projects
+                .iter()
+                .any(|p| p.name == "resolved-project" && p.directory == "/tmp/resolved-dir")
+        );
+        assert!(status.contains("resolved-project"));
+        let requests = seen.lock().unwrap().clone();
+        assert!(requests.iter().any(|req| {
+            req.starts_with("GET /api/location") && req.contains("requested-alias")
+        }));
+        drop(handle);
+    }
 
     #[test]
     fn demo_reply_quote_truncates_long_prompt_with_ellipsis() {

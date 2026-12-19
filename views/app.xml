@@ -5,14 +5,14 @@
                 <Text bgcolor="{{ bg_color }}" fgcolor="{{ accent_color }}">OpenCode Native</Text>
                 <Text bgcolor="{{ bg_color }}" fgcolor="{{ muted_color }}">{{ source_badge }}</Text>
                 <Text bgcolor="{{ bg_color }}" fgcolor="{{ muted_color }}">PROJECTS</Text>
-                <Table model="project_rows" selection="project_selection" onrowclick="#project_clicked" header="false" showgrid="false" scrollbar="false" rowheight="26" height="112" bgcolor="{{ surface_color }}" fgcolor="{{ fg_color }}">
+                <Table model="project_rows" selection="project_selection" onrowclick="#project_clicked" contextmenu="project_menu" header="false" showgrid="false" scrollbar="false" rowheight="26" height="112" bgcolor="{{ surface_color }}" fgcolor="{{ fg_color }}">
                     <Column name="Project" weight="3"/>
                     <Column name="Chats" weight="1"/>
                 </Table>
                 <TextField model="filter" placeholder="Search sessions…" onchange="#filter_changed" bgcolor="{{ surface_color }}" fgcolor="{{ fg_color }}"/>
                 <Text bgcolor="{{ bg_color }}" fgcolor="{{ muted_color }}">SESSIONS</Text>
                 <Text if="sidebar_empty" bgcolor="{{ bg_color }}" fgcolor="{{ muted_color }}">{{ sidebar_empty_text }}</Text>
-                <Table model="session_rows" selection="session_selection" onrowclick="#session_clicked" header="false" showgrid="false" scrollbar="true" rowheight="30" hstretch="true" vstretch="true" bgcolor="{{ surface_color }}" fgcolor="{{ fg_color }}">
+                <Table model="session_rows" selection="session_selection" onrowclick="#session_clicked" contextmenu="session_menu" header="false" showgrid="false" scrollbar="true" rowheight="30" hstretch="true" vstretch="true" bgcolor="{{ surface_color }}" fgcolor="{{ fg_color }}">
                     <Column name="Session" weight="4"/>
                     <Column name="When" weight="1"/>
                 </Table>
@@ -50,4 +50,11 @@
     </VStack>
     <Shortcut key="F5" onpressed="#refresh"/>
     <mpsc name="inbox" onmessage="#on_source_message"/>
+    <ContextMenu id="project_menu">
+        <MenuItem label="Create project" onpressed="#create_project"/>
+    </ContextMenu>
+    <ContextMenu id="session_menu">
+        <MenuItem label="Create session" onpressed="#create_session"/>
+        <MenuItem label="Delete session" onpressed="#delete_session" when="row"/>
+    </ContextMenu>
 </MainWindow>
