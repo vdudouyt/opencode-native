@@ -263,14 +263,6 @@ impl App {
         bridge.status = self.status_line.get().clone();
     }
 
-    fn refresh_theme(&mut self) {
-        let resolved = ResolvedTheme::resolve();
-        let mode = resolved.mode.label();
-        self.apply_resolved_theme(resolved);
-        self.set_status(format!("Theme refreshed from OS ({mode})"));
-        self.sync_view_and_header();
-    }
-
     fn on_source_message(&mut self, message: SourceMessage) {
         if self.active_generation == Some(message.generation) {
             self.on_source_event(message.event);
@@ -1336,7 +1328,7 @@ mod tests {
         let xml = include_str!("../views/app.xml");
         assert!(!xml.contains("<Shortcut key=\"Enter\""));
         assert!(!xml.contains("<Shortcut key=\"Escape\""));
-        assert!(xml.contains("Refresh theme"));
+        assert!(!xml.contains("Refresh theme"));
         assert!(!xml.contains("Enter sends"));
         assert!(xml.contains("Jump to latest"));
         assert!(xml.contains("Drag to select · Ctrl/Cmd+C · F5"));
@@ -1880,7 +1872,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_theme_follows_os_current_and_has_single_status_label() {
+    fn resolved_theme_follows_os_current_in_app_and_bridge() {
         let mut app = App::new(SourceMode::Demo);
         let mut base = rsfusion::theme::Theme::dark();
         base.palette.background = Color::Custom(7, 9, 13);
@@ -1902,17 +1894,16 @@ mod tests {
         assert_eq!(bridge.theme.monospace_font.family, "Mono Test");
         assert_eq!(bridge.theme.monospace_font.size, 14);
         drop(bridge);
-        app.refresh_theme();
-        let curr = rsfusion::theme::current();
-        assert_eq!(app.canvas_theme.palette, curr.palette);
-        assert_eq!(app.document.borrow().theme.palette, curr.palette);
-        assert_eq!(curr.dark, app.palette.mode == crate::theme::ThemeMode::Dark);
-        assert!(
-            app.status_line
-                .get()
-                .starts_with("Theme refreshed from OS (")
+        let curr = ResolvedTheme::resolve();
+        app.apply_resolved_theme(curr);
+        assert_eq!(
+            app.document.borrow().theme.palette,
+            rsfusion::theme::current().palette
         );
-        assert!(!app.status_line.get().contains("Dark (Dark)"));
+        assert_eq!(
+            rsfusion::theme::current().dark,
+            app.palette.mode == crate::theme::ThemeMode::Dark
+        );
     }
 
     #[test]

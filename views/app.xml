@@ -25,7 +25,6 @@
                         <Text bgcolor="{{ bg_color }}" fgcolor="{{ muted_color }}">{{ session_subtitle }}</Text>
                     </VStack>
                     <Text bgcolor="{{ bg_color }}" fgcolor="{{ accent_color }}">{{ session_status }}</Text>
-                    <Button onclick="#refresh_theme">Refresh theme</Button>
                 </HStack>
                 <HLine/>
                 <crate::widget::ConversationWidget document="{{ document }}" onaction="#on_widget_action" hstretch="true" vstretch="true"/>

@@ -32,7 +32,6 @@ cargo run -- --server http://127.0.0.1:4096
 cargo run -- --live
 
 # The app always follows rsfusion::theme::current() (OS palette + OS fonts).
-# Use the header "Refresh theme" button to re-query the OS palette/fonts.
 
 # Tests
 cargo test
@@ -54,8 +53,6 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
   whitespace-only input is rejected.
 - **F5** or **Refresh** reloads the data source. **Retry** on an error state
   refreshes and can respawn a missing/dead worker.
-- **Refresh theme** re-queries `rsfusion::theme::current()` and re-applies the
-  OS palette/fonts (there is no forced light/dark override).
 - Sidebar: filter projects (`All projects` + one row per project), search
   sessions, click a session to open it; an empty search/project shows a short
   empty-state hint. Streaming rows keep a fixed two-character indicator slot so
@@ -83,7 +80,7 @@ or `xvfb-run`. On a normal desktop just `cargo run`.
 
 | File | Responsibility |
 |---|---|
-| `views/app.xml` | RSFusion XML shell: window outer margin, `Splitter`, project/session `Table`s, search `TextField`, empty-search hint, session header, `TextArea` composer, conditional native **↓ Jump to latest** row outside the canvas, `ConversationWidget` bound with `onaction="#on_widget_action"`, Send/Cancel/Refresh/Refresh theme buttons, F5 shortcut, worker inbox mpsc wiring. |
+| `views/app.xml` | RSFusion XML shell: window outer margin, `Splitter`, project/session `Table`s, search `TextField`, empty-search hint, session header, `TextArea` composer, conditional native **↓ Jump to latest** row outside the canvas, `ConversationWidget` bound with `onaction="#on_widget_action"`, Send/Cancel/Refresh buttons, F5 shortcut, worker inbox mpsc wiring. |
 | `src/app.rs` | `App` view controller. `prepare` reads `theme::current()`, `apply_resolved_theme` maps OS palette/fonts into app state; sidebar projection, send/cancel/refresh, worker lifecycle, recoverable load errors, source event handling, typed `on_widget_action` event handler (EditPrompt, Reload, FollowBottomChanged/Jump row). |
 | `src/state.rs` | Presentation layer around opencode-kit's canonical `Message` values (stored in a plain `Vec` to avoid mutating `Transcript::messages` directly and staling its private incremental index). `SessionDoc` caches per-message version stamps plus receive-time signatures and user attachment snapshots (`MessageSnapshots`), so replacements never recompute old hashes or reread overwritten globals. Defines `SourceEvent`/`SourceMessage`/`SourceCommand`/`WidgetAction`, redacted URL origins. |
 | `src/source.rs` | Worker-thread data sources. Demo parses fixture JSON with `opencode_kit::model::parse_wire_page` and schedules streaming deltas. Live uses `opencode_kit::client::{Server, Prompt}` with bounded-timeout requests, worker-side page snapshot/digest work, generation-tagged events with pre-send cancellation checks, inline message reads, polling, delayed post-cancel refresh, and a `SourceHandle` with a short cooperative shutdown/join bound. |
@@ -283,10 +280,10 @@ decode PNG attachments into RSFusion's `RgbaImage`.
   palette, but window/container backgrounds and uncolored native controls do
   not follow an app-level forced light/dark override. We therefore removed the
   forced Light/Dark toggle and env override and always follow
-  `rsfusion::theme::current()`, with an explicit **Refresh theme** action.
+  `rsfusion::theme::current()` resolved at startup.
 - **No OS theme-change notification/repaint hook**: `theme::current()` refreshes
   the cached snapshot, but a running window is not repainted automatically when
-  the desktop switches appearance; the user must press **Refresh theme**.
+  the desktop switches appearance.
 - **No generic widget timer/repaint scheduling hook**: toast expiry is timestamped
   and hides on the next draw/event, because widgets cannot schedule a delayed
   repaint themselves. A `request_repaint_after(duration)` hook would let toasts

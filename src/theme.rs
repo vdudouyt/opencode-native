@@ -8,10 +8,9 @@
 //!
 //! The app always follows the OS-resolved theme: RSFusion does not currently
 //! provide an app-wide native override for window/container/control colors, so
-//! a forced light/dark toggle would leave mismatched native gaps. A manual
-//! "Refresh theme" action re-queries `theme::current()` for platforms that do
-//! not emit a theme-change notification yet. When RSFusion evolves its generic
-//! palette, only this file needs to change.
+//! a forced light/dark toggle would leave mismatched native gaps. The theme is
+//! resolved from `theme::current()` at startup. When RSFusion evolves its
+//! generic palette, only this file needs to change.
 
 use rsfusion::theme as rs_theme;
 use rsfusion::types::Color;
