@@ -564,6 +564,10 @@ struct LivePoll {
     next_at: Instant,
     last_sig: Option<u64>,
     reply_message_id: Option<String>,
+    /// Consecutive polls where the latest assistant step looked finished but
+    /// the server's active-session state could not be read. Used as a bounded
+    /// fallback grace period instead of ending the poll immediately.
+    unknown_finish_polls: u8,
 }
 
 fn project_name(directory: &str) -> String {
@@ -998,6 +1002,38 @@ fn connect_live(
     Some(server)
 }
 
+/// How many extra polls to wait when the latest assistant step already looks
+/// finished but `/api/session/active` could not tell us whether the turn is
+/// still running.
+const UNKNOWN_FINISH_GRACE_POLLS: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionActivity {
+    Running,
+    Idle,
+    Unknown,
+}
+
+/// Whether `session_id` still has a running execution on the server.
+///
+/// One OpenCode turn can contain several assistant messages (steps): a
+/// tool-calling step's message receives `time.completed` before the next step
+/// and its assistant message exist. Only the session's active state tells us
+/// whether the whole turn has finished.
+fn session_activity(server: &Server, session_id: &str) -> SessionActivity {
+    let Ok(value) = server.get_within("/api/session/active", LIVE_READ_TIMEOUT) else {
+        return SessionActivity::Unknown;
+    };
+    let Some(active) = value.get("data").and_then(serde_json::Value::as_object) else {
+        return SessionActivity::Unknown;
+    };
+    if active.contains_key(session_id) {
+        SessionActivity::Running
+    } else {
+        SessionActivity::Idle
+    }
+}
+
 /// Poll one in-flight prompt; returns true when the poll should end.
 fn poll_live_once(
     server: &Server,
@@ -1064,18 +1100,47 @@ fn poll_live_once(
             {
                 active.reply_message_id = Some(assistant_id.clone());
                 if finished {
-                    let _ = emit(
-                        tx,
-                        cancel,
-                        generation,
-                        SourceEvent::AssistantDone {
-                            session_id,
-                            message_id: Some(assistant_id),
-                            cancelled: false,
-                            error,
-                        },
-                    );
-                    return true;
+                    let activity = session_activity(server, &session_id);
+                    if cancel.load(Ordering::SeqCst) {
+                        return true;
+                    }
+                    let done = match activity {
+                        SessionActivity::Running => {
+                            // The step finished, but the turn is still running
+                            // and may open another assistant message next.
+                            active.unknown_finish_polls = 0;
+                            false
+                        }
+                        SessionActivity::Idle => {
+                            active.unknown_finish_polls = 0;
+                            true
+                        }
+                        SessionActivity::Unknown => {
+                            if active.unknown_finish_polls < UNKNOWN_FINISH_GRACE_POLLS {
+                                active.unknown_finish_polls += 1;
+                                false
+                            } else {
+                                active.unknown_finish_polls = 0;
+                                true
+                            }
+                        }
+                    };
+                    if done {
+                        let _ = emit(
+                            tx,
+                            cancel,
+                            generation,
+                            SourceEvent::AssistantDone {
+                                session_id,
+                                message_id: Some(assistant_id),
+                                cancelled: false,
+                                error,
+                            },
+                        );
+                        return true;
+                    }
+                } else {
+                    active.unknown_finish_polls = 0;
                 }
             }
             if active.started.elapsed() >= LIVE_POLL_TIMEOUT {
@@ -1383,6 +1448,7 @@ fn run_live(
                             next_at: Instant::now() + Duration::from_millis(250),
                             last_sig: None,
                             reply_message_id: None,
+                            unknown_finish_polls: 0,
                         });
                     }
                     Err(err) => {
@@ -1801,6 +1867,7 @@ mod tests {
             next_at: Instant::now(),
             last_sig: None,
             reply_message_id: None,
+            unknown_finish_polls: 0,
         };
         let server = Server::anonymous("http://127.0.0.1:9");
         let ended = poll_live_once(&server, &mut active, &tx, &cancel, 7);
@@ -1828,6 +1895,7 @@ mod tests {
             next_at: Instant::now(),
             last_sig: None,
             reply_message_id: None,
+            unknown_finish_polls: 0,
         };
         assert!(poll_live_once(&server, &mut active2, &tx2, &cancel, 7));
         assert!(matches!(
@@ -2235,6 +2303,117 @@ mod tests {
         assert!(prompt_body.contains("\"id\":\"msg_prompt_ascending\""));
         drop(handle);
     }
+
+    #[test]
+    fn live_poll_waits_for_follow_up_assistant_step_before_finishing() {
+        use std::sync::Mutex;
+
+        struct State {
+            prompt_sent: bool,
+            page: u8,
+            active_checks: usize,
+        }
+        let state = Arc::new(Mutex::new(State {
+            prompt_sent: false,
+            page: 0,
+            active_checks: 0,
+        }));
+        let handler_state = Arc::clone(&state);
+        let server = MockServer::start(move |req| {
+            let first = req.lines().next().unwrap_or("");
+            if first.starts_with("GET /api/session?") {
+                return (
+                    200,
+                    r#"{"data":[{"id":"ses_mock","title":"Mock","location":{"directory":"/tmp/mock"},"time":{"created":1,"updated":2}}]}"#.into(),
+                    Duration::ZERO,
+                );
+            }
+            if first.starts_with("GET /api/session/active") {
+                let mut st = handler_state.lock().unwrap();
+                st.active_checks += 1;
+                let body = if st.page == 1 {
+                    r#"{"data":{"ses_mock":{"type":"running"}}}"#
+                } else {
+                    r#"{"data":{}}"#
+                };
+                return (200, body.into(), Duration::ZERO);
+            }
+            if first.starts_with("POST /api/session/ses_mock/prompt") {
+                handler_state.lock().unwrap().prompt_sent = true;
+                return (200, r#"{"data":{"id":"msg_user"}}"#.into(), Duration::ZERO);
+            }
+            if first.contains("/message?") {
+                let mut st = handler_state.lock().unwrap();
+                let body = if !st.prompt_sent {
+                    r#"{"data":[]}"#
+                } else if st.page == 0 {
+                    st.page = 1;
+                    // Tool-calling step completed, but the turn still has a
+                    // follow-up assistant message coming.
+                    r#"{"data":[{"id":"msg_user","type":"user","time":{"created":1},"text":"hello"},{"id":"msg_a1","type":"assistant","time":{"created":2,"completed":3},"content":[{"type":"text","text":"step one"}]}]}"#
+                } else {
+                    st.page = 2;
+                    r#"{"data":[{"id":"msg_user","type":"user","time":{"created":1},"text":"hello"},{"id":"msg_a1","type":"assistant","time":{"created":2,"completed":3},"content":[{"type":"text","text":"step one"}]},{"id":"msg_a2","type":"assistant","time":{"created":4,"completed":5},"content":[{"type":"text","text":"step two"}]}]}"#
+                };
+                return (200, body.into(), Duration::ZERO);
+            }
+            (200, "{}".into(), Duration::ZERO)
+        });
+        let (tx, rx) = rsfusion::mpsc::channel::<SourceMessage>();
+        let handle = spawn_source(
+            SourceMode::Live {
+                base: server.base.clone(),
+            },
+            tx,
+        )
+        .expect("live worker");
+        loop {
+            let msg = wait_message(&rx, Duration::from_secs(3)).expect("initial");
+            if matches!(msg.event, SourceEvent::Initial { .. }) {
+                break;
+            }
+        }
+        handle
+            .send(SourceCommand::SendPrompt {
+                session_id: "ses_mock".into(),
+                user_id: "msg_user".into(),
+                assistant_id: None,
+                text: "hello".into(),
+            })
+            .unwrap();
+        let mut saw_step_two = false;
+        let done_id = loop {
+            let msg = wait_message(&rx, Duration::from_secs(6)).expect("poll events");
+            match msg.event {
+                SourceEvent::TranscriptLoaded { messages, .. } => {
+                    if messages.iter().any(|m| m.id() == "msg_a2") {
+                        saw_step_two = true;
+                    }
+                }
+                SourceEvent::AssistantDone {
+                    message_id, error, ..
+                } => {
+                    assert!(error.is_none(), "unexpected error: {error:?}");
+                    break message_id;
+                }
+                _ => {}
+            }
+        };
+        assert!(
+            saw_step_two,
+            "follow-up assistant step was not delivered before AssistantDone"
+        );
+        assert_eq!(done_id.as_deref(), Some("msg_a2"));
+        let st = state.lock().unwrap();
+        assert_eq!(st.page, 2);
+        assert!(
+            st.active_checks >= 2,
+            "poll should re-check active state after the first step finished"
+        );
+        drop(st);
+        drop(handle);
+    }
+
 
     #[test]
     fn demo_reply_quote_truncates_long_prompt_with_ellipsis() {
